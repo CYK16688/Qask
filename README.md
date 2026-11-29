@@ -16,6 +16,8 @@ A local-first desktop workspace that turns the AI sites you already use into one
 
 [Why Qask](#why-qask) · [Tour](#a-tour-of-the-workspace) · [Install](#install) · [中文说明](#中文说明) · [Docs](docs/user-guide.md)
 
+[请外援 · DeepSeek Harness Desktop plugin](https://github.com/CYK16688/dsh-qask#readme)
+
 </div>
 
 ![Qask four-panel workspace: a quiet dark desktop with four AI websites arranged in a 2×2 grid and one shared composer.](docs/images/layout-quad.png)
