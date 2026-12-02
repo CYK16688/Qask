@@ -77,6 +77,7 @@ test('the main process writes trusted recordings/pasted images into the visible 
   assert.doesNotMatch(result.fileName, /[\\/]|\.\./);
 
   const savedPath = path.join(tmpRoot, 'Pictures', 'Qask Attachments', result.fileName);
+  assert.equal(result.filePath, savedPath);
   assert.equal(path.dirname(savedPath), api.getAttachmentSaveDirectory());
   assert.equal(fs.readFileSync(savedPath, 'utf8'), 'png-bytes');
 
@@ -131,6 +132,7 @@ test('recordings and pasted images are persisted before the attachment chip clai
   assert.match(renderer, /persistAttachmentFile\(file, ATTACHMENT_KINDS\.audio\)/);
   assert.match(renderer, /persistAttachmentFile\(file, ATTACHMENT_KINDS\.image\)/);
   assert.match(renderer, /markAttachmentSaved\(entry, saved\)/);
+  assert.match(renderer, /entry\.filePath = saved\.filePath/);
   assert.match(renderer, /录音已保存到 \$\{saved\.displayPath\}/);
   assert.match(renderer, /dataset\.attachmentAction = "reveal"/);
   assert.match(renderer, /window\.qask\?\.attachments\?\.reveal\?\.\(savedName\)/);

@@ -3572,3 +3572,166 @@ html[data-theme="light"] .composer-drop-hint {
 html[data-theme="light"] .attachment-local-hint {
   color: var(--text-muted);
 }
+
+/* ---------------------------------------------------------------------------
+   Magpie panel
+   A magpie panel is not a website: the shell draws its transcript and streams
+   the reply from magpie's gateway. It fills the same box a webview would, so
+   the layouts and the panel zoom controls keep working unchanged.
+--------------------------------------------------------------------------- */
+.magpie-panel {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--surface-softer);
+  border-radius: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.magpie-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--stroke-soft);
+  background: var(--surface-soft);
+  flex: none;
+}
+
+.magpie-model-select {
+  flex: 1;
+  min-width: 0;
+  max-width: 100%;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--stroke);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  appearance: none;
+  cursor: pointer;
+}
+
+.magpie-model-select:disabled {
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.magpie-model-select:focus-visible {
+  outline: 2px solid var(--accent-hover);
+  outline-offset: 1px;
+}
+
+.magpie-stop-button {
+  flex: none;
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--stroke);
+  background: var(--surface);
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.magpie-stop-button:hover {
+  color: var(--text);
+  border-color: var(--accent-hover);
+}
+
+.magpie-transcript {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  scrollbar-width: thin;
+}
+
+.magpie-empty {
+  margin: auto;
+  max-width: 22em;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.magpie-message {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 100%;
+}
+
+.magpie-message-meta {
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
+
+.magpie-message-body {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text);
+}
+
+.magpie-message-user .magpie-message-body {
+  color: var(--text-dim);
+}
+
+.magpie-message-error .magpie-message-body {
+  color: #f87171;
+  font-size: 12px;
+}
+
+html[data-theme="light"] .magpie-message-error .magpie-message-body {
+  color: #b91c1c;
+}
+
+.magpie-footbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  border-top: 1px solid var(--stroke-soft);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  min-height: 26px;
+}
+
+.magpie-usage {
+  color: var(--text-muted);
+}
+
+.magpie-panel-status {
+  margin-left: auto;
+  text-align: right;
+}
+
+.magpie-panel-status[data-level="error"] {
+  color: #f87171;
+}
+
+html[data-theme="light"] .magpie-panel-status[data-level="error"] {
+  color: #b91c1c;
+}
+
+.magpie-panel-status[data-level="success"] {
+  color: var(--text-muted);
+}
+
+.panel[data-magpie-busy="true"] .magpie-model-select {
+  opacity: 0.75;
+}

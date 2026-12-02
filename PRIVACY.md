@@ -46,17 +46,23 @@ selected from disk, Qask resolves and verifies the selected regular file
 in the trusted main process before it joins the local queue. It rejects hidden
 files, `.git` paths, protected home-directory credential locations, Qask's own
 session data, and obvious credential/GitHub-sensitive filenames before any
-provider payload is created. This is a protective filename/path filter, not a
-content classifier: Qask cannot infer whether an otherwise ordinary file
-contains confidential material. Qask does not automatically attach files from
+provider payload is created. Only supported image, audio, and PDF suffixes can
+join the attachment queue, and Qask derives the upload name and MIME type from
+the file it resolved rather than from renderer-supplied labels. This is a
+protective filename/path/type filter, not a content classifier: Qask cannot
+infer whether an otherwise ordinary file contains confidential material. Qask does not automatically attach files from
 a folder, the clipboard, screenshots, or a repository.
 
 Qask does not pass attachment bytes, filenames, paths, metadata, `data:` URIs,
 Blob/File objects, DataTransfer, or clipboard payloads into a third-party
-page's JavaScript. For an attachment-bearing turn it does not run a Qask guest
-script or auto-send the text. Use each website's visible upload interface,
-then confirm and send there. That website may upload, retain, or process the
-file under its own policies; Qask cannot confirm acceptance, reading, deletion,
+page's JavaScript. When automatic upload is enabled, Qask places the resolved
+local file in the site's own file input and only then fills the text through
+the provider's normal composer and may attempt its usual send action; if that
+placement fails, the panel does not fill or send text, and the draft and local
+attachment remain. With automatic upload disabled, Qask sends text only. The
+attachment is never included in the composer script. Use each website's visible
+upload interface, then confirm and send there. That website may upload,
+retain, or process the file under its own policies; Qask cannot confirm acceptance, reading, deletion,
 or processing. Do not submit confidential material to a provider unless you
 accept that provider's terms and privacy policy.
 

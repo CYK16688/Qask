@@ -720,7 +720,7 @@ test('attachment-bearing status output contains no selected attachment name or p
   const submitSource = renderer.slice(submitStart, submitEnd);
 
   assert.doesNotMatch(submitSource, /entry\.file\.name|localAttachments\.map\(/);
-  assert.match(submitSource, /附件已尝试填入网页上传控件|部分附件上传失败/);
+  assert.match(submitSource, /附件已填入网页上传控件|已跳过这些网页的文字发送/);
 });
 
 test('guest execution failures and attachment removal statuses do not log remote errors or local filenames', () => {
@@ -959,7 +959,7 @@ test('custom webpage models require explicit confirmation before they can auto-s
 
   assert.match(renderer, /allowAutoSend: Boolean\(model\.allowAutoSend\)/);
   assert.match(renderer, /modelAddAutoSendInput/);
-  assert.match(renderer, /config\.allowAutoSend \? true : false/);
+  assert.match(renderer, /config\.allowAutoSend && !fillOnly \? true : false/);
 });
 
 test('text-only webview dispatch reports attempted auto-send separately from input fill', () => {
@@ -972,7 +972,7 @@ test('text-only webview dispatch reports attempted auto-send separately from inp
   assert.match(renderer, /const filledCount = summary\.filled;/);
   assert.match(renderer, /const errorCount = summary\.failed;/);
   assert.match(renderer, /attemptedAutoSend: entries\.filter\(\(entry\) => entry\?\.attemptedAutoSend === true\)\.length/);
-  assert.match(renderer, /已尝试触发 \$\{attemptedCount\} 个网页发送/);
+  assert.match(renderer, /已尝试触发 \$\{attemptedCount\} 个面板发送/);
   assert.match(renderer, /已填充 \$\{filledCount\} 个网页输入框，请在网页中确认发送/);
   assert.doesNotMatch(renderer, /成功发送到 \$\{successCount\} 个模型/);
 });

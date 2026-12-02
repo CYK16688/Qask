@@ -151,6 +151,38 @@ const ATTACHMENT_ALLOWED_EXTENSIONS = {
   document: new Set(['.pdf']),
 };
 
+const ATTACHMENT_MIME_BY_EXTENSION = new Map([
+  ['.png', 'image/png'],
+  ['.jpg', 'image/jpeg'],
+  ['.jpeg', 'image/jpeg'],
+  ['.gif', 'image/gif'],
+  ['.webp', 'image/webp'],
+  ['.webm', 'audio/webm'],
+  ['.ogg', 'audio/ogg'],
+  ['.mp3', 'audio/mpeg'],
+  ['.wav', 'audio/wav'],
+  ['.m4a', 'audio/mp4'],
+  ['.aac', 'audio/aac'],
+  ['.flac', 'audio/flac'],
+  ['.pdf', 'application/pdf'],
+]);
+
+// The main process derives the upload kind and MIME type from the real file it
+// resolved, never from renderer-supplied labels, so an attachment cannot claim
+// to be an image while carrying another file type.
+function getAttachmentKindForFileName(name) {
+  const extension = path.extname(String(name || '')).toLowerCase();
+  if (!extension) return null;
+  for (const [kind, allowedExtensions] of Object.entries(ATTACHMENT_ALLOWED_EXTENSIONS)) {
+    if (allowedExtensions.has(extension)) return kind;
+  }
+  return null;
+}
+
+function getAttachmentMimeType(name) {
+  return ATTACHMENT_MIME_BY_EXTENSION.get(path.extname(String(name || '')).toLowerCase()) || '';
+}
+
 // The renderer and main process both need a safe basename for files Qask writes
 // itself (recordings and pasted images). Keep it a pure function so the rule can
 // be tested without an Electron runtime.
@@ -177,5 +209,7 @@ module.exports = {
   inspectAttachmentPath,
   isRestrictedCustomProviderUrl,
   sanitizeAttachmentFileName,
+  getAttachmentKindForFileName,
+  getAttachmentMimeType,
   ATTACHMENT_EXTENSION_BY_KIND,
 };

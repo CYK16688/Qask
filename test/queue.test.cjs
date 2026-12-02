@@ -92,7 +92,8 @@ test('submitting in queue mode enqueues text instead of broadcasting immediately
   assert.match(renderer, /void processMessageQueue\(\)/);
   assert.match(renderer, /async function processMessageQueue\(\)/);
   assert.match(renderer, /dispatchSnapshotToPanels\(snapshot\)/);
-  assert.match(renderer, /captureAnswerBaselines\(snapshot\.recipients\)/);
+  assert.match(renderer, /snapshot: createBroadcastSnapshot\(panels, activePanelCount, normalized, \[\]\)/);
+  assert.match(renderer, /deliverQueuedRecipients\(item, skipBusyTargets\)/);
   assert.match(renderer, /attemptedAutoSend === true/);
   assert.match(renderer, /extractPanelAnswer\(panelState\)/);
   assert.match(renderer, /isPanelGenerating\(panelState\)/);

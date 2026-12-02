@@ -102,13 +102,20 @@ test('embedded webpages have no Qask panel header and webview zoom is applied af
   const styles = fs.readFileSync(path.join(root, 'src/styles.css'), 'utf8');
   const userGuide = fs.readFileSync(path.join(root, 'docs/user-guide.md'), 'utf8');
 
+  // A magpie panel is not an embedded webpage: it draws its own transcript and
+  // carries its model picker, so the "no header inside a panel" rule is checked
+  // against the web-panel drawing code only.
+  const webPanelCode = renderer
+    .replace(/\/\/ -{10,}\s*\n\/\/ Magpie panels[\s\S]*?(?=\nfunction loadModel\()/g, '')
+    .replace(/const MAGPIE_MODEL_ID[\s\S]*?(?=\nfunction loadModel\()/g, '');
+
   assert.doesNotMatch(renderer, /className = "panel-actions"/);
   assert.doesNotMatch(renderer, /刷新此网页/);
   assert.doesNotMatch(renderer, /缩小网页/);
   assert.doesNotMatch(renderer, /放大网页/);
   assert.doesNotMatch(renderer, /网页缩放/);
-  assert.doesNotMatch(renderer, /model-select/);
-  assert.doesNotMatch(renderer, /document\.createElement\("select"\)/);
+  assert.doesNotMatch(webPanelCode, /model-select/);
+  assert.doesNotMatch(webPanelCode, /document\.createElement\("select"\)/);
   assert.doesNotMatch(renderer, /panel-model-label/);
   assert.doesNotMatch(renderer, /panel-header/);
   assert.doesNotMatch(styles, /\.panel-actions|\.panel-zoom-controls|\.panel-action-button|\.panel-zoom-readout/);

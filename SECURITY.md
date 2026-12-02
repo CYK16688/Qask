@@ -32,12 +32,26 @@ sanitized advisory after affected users can update.
 Qask loads remote AI websites in sandboxed, context-isolated webviews without
 Node integration. Provider sessions deny permissions, downloads, and popups.
 Composer injection requires a trusted HTTPS provider origin. The main-process
-IPC surface is restricted to trusted Qask shell requests.
+IPC surface is restricted to trusted Qask shell requests. Only the trusted shell
+window may attach provider webviews. Guest-targeted actions additionally require
+a main-window webview whose session still carries the
+provider policy created at attach time, whose current URL matches that policy's
+exact HTTPS origin, and whose origin is not authentication-only. Attachment
+upload accepts only supported image, audio, and PDF files and derives the
+upload name and MIME type in the main process.
 
 These boundaries are intentionally narrow. Do not add a preload to provider
 webviews, relax web security, add a remote debugging port, expose raw IPC, or
 add filesystem/Git/GitHub access without a threat model, tests, and independent
 security review.
+
+The DSH plugin uses DSH connection authorization for native session deletion.
+Authorized clients can delete eligible native sessions in the DSH profile,
+including ordinary sessions outside a Qask workbench. Confirmation is bound to
+the session, its revision, and the deletion impact shown in the preview. Grant
+this access only to clients trusted with that scope. A DSH deployment with
+different client privileges must enforce delete permission for the target
+session before exposing this endpoint.
 
 ## Release gates
 

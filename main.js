@@ -22,7 +22,383 @@ if (initialUserDataPath) {
 if (process.platform === "win32") {
   app.setAppUserModelId("com.icreator.qask");
 }
-const { inspectAttachmentPath, sanitizeAttachmentFileName } = require("./local-data-boundary.cjs");
+const {
+  inspectAttachmentPath,
+  sanitizeAttachmentFileName,
+  getAttachmentKindForFileName,
+  getAttachmentMimeType,
+} = require("./local-data-boundary.cjs");
+
+// ---------------------------------------------------------------------------
+// Magpie bridge
+//
+// Magpie is a local LLM gateway the user runs on this machine. It serves every
+// model the user has configured — subscriptions, API keys, local models and
+// routing groups — behind one OpenAI-compatible endpoint on loopback.
+//
+// This bridge is the only place Qask talks to it, and it runs in the main
+// process on purpose. Magpie refuses a browser-ish caller: a request carrying
+// `Origin: null` (what a file:// renderer sends) is answered 403 by its
+// corsGuard, and even a gateway key does not earn CORS headers, so the renderer
+// could not read the reply. A request from here carries no Origin at all, which
+// magpie's corsGuard explicitly lets through untouched — the same path every
+// agent takes.
+//
+// Magpie's own docs (docs/integrating.md) describe exactly this use: read the
+// port from settings.json, never write it, and name the caller with a
+// `magpie-<app-id>` key so its Usage page can attribute the calls.
+// ---------------------------------------------------------------------------
+const MAGPIE_DEFAULT_PORT = 3425;
+const MAGPIE_CALLER_KEY = "magpie-qask";
+const MAGPIE_SETTINGS_TTL_MS = 5_000;
+const MAGPIE_HELLO_TIMEOUT_MS = 2_500;
+const MAGPIE_MODELS_TIMEOUT_MS = 10_000;
+const MAGPIE_CHAT_TIMEOUT_MS = 15_000;
+
+// Only a loopback magpie is ever dialled: a "port" read from a file the user
+// can edit must never turn this bridge into a way to reach another computer.
+const MAGPIE_ALLOWED_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1"]);
+
+let magpieSettingsCache = null; // { at: number, value: { port, base, reason } }
+const magpieRequests = new Map(); // requestId -> AbortController
+
+function magpieConfigDirCandidates() {
+  const home = app.getPath("home");
+  const dirs = [];
+  const xdg = process.env.XDG_CONFIG_HOME;
+  if (typeof xdg === "string" && xdg) {
+    dirs.push(path.join(xdg, "magpie"));
+  }
+  // Magpie's docs: ~/.config/magpie, or $XDG_CONFIG_HOME/magpie when set.
+  // Windows keeps the same shape under the user's folder.
+  dirs.push(path.join(home, ".config", "magpie"));
+  return dirs;
+}
+
+// readMagpieEndpoint returns where magpie listens, or why it could not be
+// found. It reads settings.json only; it never writes.
+function readMagpieEndpoint() {
+  const now = Date.now();
+  if (magpieSettingsCache && now - magpieSettingsCache.at < MAGPIE_SETTINGS_TTL_MS) {
+    return magpieSettingsCache.value;
+  }
+  let value = null;
+  for (const dir of magpieConfigDirCandidates()) {
+    let raw;
+    try {
+      raw = fs.readFileSync(path.join(dir, "settings.json"), "utf8");
+    } catch (error) {
+      continue;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      value = { port: 0, base: "", reason: "settings-unreadable" };
+      break;
+    }
+    const configured = Number(parsed?.port);
+    const port = Number.isInteger(configured) && configured >= 1024 && configured <= 65535
+      ? configured
+      : MAGPIE_DEFAULT_PORT;
+    value = { port, base: `http://127.0.0.1:${port}`, reason: "" };
+    break;
+  }
+  if (!value) {
+    // settings.json lives where magpie was started with; an address from the
+    // environment is still worth trying, but only on loopback.
+    const fromEnv = String(process.env.MAGPIE_ADDR || "").trim();
+    const match = /^(?:[a-z]+:\/\/)?([^:/]+):(\d{2,5})$/i.exec(fromEnv);
+    if (match && MAGPIE_ALLOWED_HOSTNAMES.has(match[1].toLowerCase())) {
+      const port = Number(match[2]);
+      value = { port, base: `http://127.0.0.1:${port}`, reason: "" };
+    } else {
+      value = { port: MAGPIE_DEFAULT_PORT, base: `http://127.0.0.1:${MAGPIE_DEFAULT_PORT}`, reason: "no-settings" };
+    }
+  }
+  magpieSettingsCache = { at: now, value };
+  return value;
+}
+
+function magpieHeaders(extra = {}) {
+  return { authorization: `Bearer ${MAGPIE_CALLER_KEY}`, ...extra };
+}
+
+// magpieErrorMessage pulls the message out of the gateway's error shape, which
+// is OpenAI's: {error: {message}}. The raw body is never echoed: it can carry
+// the upstream vendor's own text.
+function magpieErrorMessage(body, status) {
+  try {
+    const parsed = JSON.parse(body);
+    const message = parsed?.error?.message;
+    if (typeof message === "string" && message.trim()) return message.trim();
+  } catch (error) {
+    /* not JSON */
+  }
+  return `magpie answered ${status}`;
+}
+
+function magpieNetworkError(error) {
+  const name = error?.name || "";
+  if (name === "AbortError" || name === "TimeoutError") return "magpie did not answer in time";
+  const code = error?.cause?.code || error?.code || "";
+  if (code === "ECONNREFUSED" || code === "ECONNRESET" || code === "EPIPE") return "magpie is not running";
+  return "could not reach magpie";
+}
+
+async function magpieFetchJson(url, { timeoutMs, init = {} } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs || MAGPIE_HELLO_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, {
+      ...init,
+      signal: controller.signal,
+      headers: magpieHeaders(init.headers),
+    });
+    const text = await response.text();
+    if (!response.ok) {
+      return { ok: false, status: response.status, error: magpieErrorMessage(text, response.status) };
+    }
+    try {
+      return { ok: true, status: response.status, data: JSON.parse(text) };
+    } catch (error) {
+      return { ok: false, status: response.status, error: "magpie answered something that is not JSON" };
+    }
+  } catch (error) {
+    return { ok: false, status: 0, error: magpieNetworkError(error) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// magpieStatus answers whether a running magpie is reachable, and on which
+// port. /api/hello identifies it, so another service on the port is reported
+// as such rather than being mistaken for a model provider.
+async function magpieStatus() {
+  const endpoint = readMagpieEndpoint();
+  if (!endpoint.base) {
+    return { running: false, port: endpoint.port, reason: endpoint.reason || "no-settings" };
+  }
+  const hello = await magpieFetchJson(`${endpoint.base}/api/hello`, { timeoutMs: MAGPIE_HELLO_TIMEOUT_MS });
+  if (!hello.ok) {
+    return {
+      running: false,
+      port: endpoint.port,
+      reason: hello.status ? "not-magpie" : "unreachable",
+      detail: hello.error,
+    };
+  }
+  if (String(hello.data?.name || "") !== "magpie") {
+    return { running: false, port: endpoint.port, reason: "not-magpie" };
+  }
+  return { running: true, port: endpoint.port, version: String(hello.data?.version || "") };
+}
+
+// magpieModels is the catalog every panel's model picker draws from. Magpie
+// lists what the user has turned on, routing groups included, so a group the
+// user built in magpie's Routing page appears here as one selectable model.
+async function magpieModels() {
+  const endpoint = readMagpieEndpoint();
+  if (!endpoint.base) {
+    return { ok: false, models: [], reason: endpoint.reason || "no-settings" };
+  }
+  const result = await magpieFetchJson(`${endpoint.base}/v1/models`, { timeoutMs: MAGPIE_MODELS_TIMEOUT_MS });
+  if (!result.ok) {
+    return {
+      ok: false,
+      models: [],
+      reason: result.status === 404 ? "not-magpie" : "unreachable",
+      detail: result.error,
+    };
+  }
+  const rows = Array.isArray(result.data?.data) ? result.data.data : [];
+  const models = rows
+    .map((row) => {
+      const id = String(row?.id ?? "");
+      return {
+        id,
+        name: String(row?.display_name || row?.id || ""),
+        owner: String(row?.owned_by || ""),
+        contextWindow: Number(row?.context_window) || 0,
+        maxOutput: Number(row?.max_output_tokens) || 0,
+        reasoning: Boolean(row?.reasoning),
+        // A routing group is magpie's own; the picker marks it differently.
+        isGroup: String(row?.owned_by ?? "") === "magpie" || id.startsWith("group/"),
+      };
+    })
+    .filter((row) => row.id);
+  models.sort((left, right) => left.id.localeCompare(right.id));
+  return { ok: true, models, port: endpoint.port };
+}
+
+// ---------------------------------------------------------------------------
+// Streaming chat
+//
+// The renderer gets one IPC event per chunk so a panel can paint as the text
+// arrives, exactly as the web panels stream their own replies. A refusal, an
+// abort and a mid-stream failure all end in exactly one `done` event, so a
+// panel never waits forever.
+// ---------------------------------------------------------------------------
+function magpieEmit(sender, requestId, payload) {
+  if (!sender || sender.isDestroyed()) return;
+  sender.send("magpie:chat-event", { requestId, ...payload });
+}
+
+function magpieParseSseChunk(buffer, onEvent) {
+  let rest = buffer;
+  for (;;) {
+    const boundary = rest.indexOf("\n\n");
+    if (boundary === -1) return rest;
+    const block = rest.slice(0, boundary);
+    rest = rest.slice(boundary + 2);
+    for (const line of block.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) continue;
+      const data = trimmed.slice(5).trim();
+      if (!data || data === "[DONE]") continue;
+      try {
+        onEvent(JSON.parse(data));
+      } catch (error) {
+        /* a keep-alive or a comment: nothing to paint */
+      }
+    }
+  }
+}
+
+function magpieTextOfDelta(chunk) {
+  const choice = Array.isArray(chunk?.choices) ? chunk.choices[0] : null;
+  const delta = choice?.delta;
+  if (!delta) return { text: "", reasoning: "" };
+  const text = typeof delta.content === "string" ? delta.content : "";
+  // Vendors disagree on where reasoning lands; magpie passes both through.
+  const reasoning = typeof delta.reasoning_content === "string"
+    ? delta.reasoning_content
+    : (typeof delta.reasoning === "string" ? delta.reasoning : "");
+  return { text, reasoning };
+}
+
+async function magpieChat(event, payload) {
+  if (!isTrustedShellSender(event)) {
+    return { ok: false, reason: "untrusted-sender" };
+  }
+  const requestId = String(payload?.requestId || "");
+  const model = String(payload?.model || "");
+  const messages = Array.isArray(payload?.messages) ? payload.messages : [];
+  if (!requestId || !model) {
+    return { ok: false, reason: "invalid-request" };
+  }
+  // Messages come from the renderer, so only the three roles a chat turn can
+  // have are forwarded, and only string content.
+  const safeMessages = messages
+    .filter((message) => message && ["system", "user", "assistant"].includes(message.role))
+    .map((message) => ({ role: message.role, content: String(message.content ?? "") }))
+    .slice(-60);
+  if (!safeMessages.length) {
+    return { ok: false, reason: "no-messages" };
+  }
+
+  const endpoint = readMagpieEndpoint();
+  if (!endpoint.base) {
+    magpieEmit(event.sender, requestId, { type: "done", ok: false, reason: "no-settings" });
+    return { ok: true, started: false };
+  }
+
+  const controller = new AbortController();
+  magpieRequests.set(requestId, controller);
+  const timeout = setTimeout(() => controller.abort(), MAGPIE_CHAT_TIMEOUT_MS);
+  const sender = event.sender;
+
+  (async () => {
+    let usage = null;
+    try {
+      const response = await fetch(`${endpoint.base}/v1/chat/completions`, {
+        method: "POST",
+        signal: controller.signal,
+        headers: magpieHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          model,
+          messages: safeMessages,
+          stream: true,
+          stream_options: { include_usage: true },
+        }),
+      });
+
+      if (!response.ok) {
+        const body = await response.text();
+        magpieEmit(sender, requestId, {
+          type: "done",
+          ok: false,
+          reason: "upstream",
+          status: response.status,
+          message: magpieErrorMessage(body, response.status),
+        });
+        return;
+      }
+
+      const reader = response.body?.getReader();
+      if (!reader) {
+        magpieEmit(sender, requestId, { type: "done", ok: false, reason: "no-stream" });
+        return;
+      }
+      const decoder = new TextDecoder();
+      let buffer = "";
+      const paint = (chunk) => {
+        if (chunk?.usage) usage = chunk.usage;
+        const { text: piece, reasoning } = magpieTextOfDelta(chunk);
+        if (piece || reasoning) {
+          magpieEmit(sender, requestId, { type: "chunk", text: piece, reasoning });
+        }
+      };
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        buffer = magpieParseSseChunk(buffer, paint);
+      }
+      if (buffer.trim()) {
+        magpieParseSseChunk(`${buffer}\n\n`, paint);
+      }
+      magpieEmit(sender, requestId, {
+        type: "done",
+        ok: true,
+        usage: usage
+          ? {
+            prompt: Number(usage.prompt_tokens) || 0,
+            completion: Number(usage.completion_tokens) || 0,
+            total: Number(usage.total_tokens) || 0,
+          }
+          : null,
+      });
+    } catch (error) {
+      const aborted = error?.name === "AbortError" || controller.signal.aborted;
+      magpieEmit(sender, requestId, {
+        type: "done",
+        ok: false,
+        reason: aborted ? "aborted" : "network",
+        message: aborted ? "" : magpieNetworkError(error),
+      });
+    } finally {
+      clearTimeout(timeout);
+      magpieRequests.delete(requestId);
+    }
+  })();
+
+  return { ok: true, started: true };
+}
+
+function magpieCancel(requestId) {
+  const key = String(requestId || "");
+  const controller = magpieRequests.get(key);
+  if (!controller) return false;
+  magpieRequests.delete(key);
+  controller.abort();
+  return true;
+}
+
+function magpieAbortAll() {
+  for (const controller of magpieRequests.values()) controller.abort();
+  magpieRequests.clear();
+}
 
 // pathToFileURL keeps the trusted-shell URL valid on Windows (`C:\...`),
 // where string-concatenated file URLs do not match the renderer frame URL.
@@ -38,6 +414,14 @@ const PROVIDER_ORIGIN_ALLOWLIST = {
   deepseek: ["https://chat.deepseek.com"],
   kimi: ["https://kimi.moonshot.cn", "https://www.kimi.com"],
 };
+// Login origins are reachable by navigation but never targets for composer
+// injection or attachment upload.
+const AUTH_ONLY_ORIGINS = new Set([
+  "https://auth.openai.com",
+  "https://accounts.google.com",
+  "https://login.microsoftonline.com",
+  "https://login.live.com",
+]);
 
 let mainWindow = null;
 let screenshots = null;
@@ -58,14 +442,6 @@ function inspectShellAttachmentPath(filePath) {
 
 if (!hasSingleInstanceLock) {
   app.quit();
-}
-
-function isHttpsUrl(value) {
-  try {
-    return new URL(value).protocol === "https:";
-  } catch {
-    return false;
-  }
 }
 
 function getProviderIdFromPartition(partition) {
@@ -110,6 +486,19 @@ function isAllowedProviderUrl(policy, value) {
   } catch {
     return false;
   }
+}
+
+function isAllowedInjectionUrl(policy, value) {
+  if (!isAllowedProviderUrl(policy, value)) return false;
+  try {
+    return !AUTH_ONLY_ORIGINS.has(new URL(value).origin);
+  } catch {
+    return false;
+  }
+}
+
+function isKimiProviderPolicy(policy) {
+  return policy?.providerId === "kimi" && policy.isCustom === false;
 }
 
 function policiesMatch(existingPolicy, nextPolicy) {
@@ -260,6 +649,10 @@ function configureWebContents(contents) {
   enforceProviderNavigation(contents);
 
   contents.on("will-attach-webview", (event, webPreferences, params) => {
+    if (!mainWindow || contents !== mainWindow.webContents) {
+      event.preventDefault();
+      return;
+    }
     const providerSession = configureProviderSession(params.partition, params.src);
     if (!providerSession) {
       event.preventDefault();
@@ -311,6 +704,22 @@ function isTrustedShellSender(event) {
   return !!mainWindow
     && event.sender === mainWindow.webContents
     && event.senderFrame?.url === QASK_SHELL_URL;
+}
+
+function getTrustedGuestProviderPolicy(guest, { injection = false } = {}) {
+  if (!guest || guest.isDestroyed()
+    || guest.getType() !== "webview"
+    || !mainWindow
+    || guest.hostWebContents !== mainWindow.webContents) {
+    return null;
+  }
+  const policy = getProviderNavigationPolicy(guest.session);
+  if (!policy) return null;
+  const currentUrl = guest.getURL();
+  const allowed = injection
+    ? isAllowedInjectionUrl(policy, currentUrl)
+    : isAllowedProviderUrl(policy, currentUrl);
+  return allowed ? policy : null;
 }
 
 async function requestMicrophoneAccess(event) {
@@ -416,6 +825,7 @@ function persistShellAttachment(event, payload) {
     return {
       saved: true,
       fileName,
+      filePath,
       displayPath: `~/${relativePath}`,
     };
   } catch (error) {
@@ -510,7 +920,10 @@ app.on("window-all-closed", () => {
   }
 });
 
-app.on("will-quit", () => globalShortcut.unregisterAll());
+app.on("will-quit", () => {
+  globalShortcut.unregisterAll();
+  magpieAbortAll();
+});
 
 const EXTERNAL_LINK_ALLOWLIST = new Set([
   "https://github.com/CYK16688/Qask",
@@ -590,7 +1003,12 @@ ipcMain.handle("attachments:inspect", (event, filePath) => {
   const inspection = inspectShellAttachmentPath(filePath);
   if (!inspection.allowed) return inspection;
   try {
-    return { ...inspection, filePath: fs.realpathSync(filePath) };
+    const resolvedPath = fs.realpathSync(filePath);
+    const attachmentKind = getAttachmentKindForFileName(resolvedPath);
+    if (!attachmentKind) {
+      return { allowed: false, reason: "unsupported-file-type" };
+    }
+    return { ...inspection, filePath: resolvedPath, attachmentKind };
   } catch (error) {
     return { allowed: false, reason: "unreadable-path" };
   }
@@ -599,10 +1017,8 @@ ipcMain.handle("attachments:inspect", (event, filePath) => {
 ipcMain.handle("guest:click-kimi-send", async (event, guestId) => {
   if (!isTrustedShellSender(event) || !mainWindow) return { ok: false, reason: "untrusted-sender" };
   const guest = webContents.fromId(Number(guestId));
-  if (!guest || guest.isDestroyed()
-    || guest.getType() !== "webview"
-    || guest.hostWebContents !== mainWindow.webContents
-    || !isHttpsUrl(guest.getURL())) {
+  const policy = getTrustedGuestProviderPolicy(guest, { injection: true });
+  if (!isKimiProviderPolicy(policy)) {
     return { ok: false, reason: "untrusted-guest" };
   }
   let attachedByUs = false;
@@ -639,40 +1055,47 @@ ipcMain.handle("attachments:upload-to-guest", async (event, payload) => {
     return { ok: false, reason: "untrusted-sender" };
   }
   const guest = webContents.fromId(Number(payload?.webContentsId));
-  if (!guest || guest.isDestroyed()
-    || guest.getType() !== "webview"
-    || guest.hostWebContents !== mainWindow.webContents
-    || !isHttpsUrl(guest.getURL())) {
+  if (!getTrustedGuestProviderPolicy(guest, { injection: true })) {
     return { ok: false, reason: "untrusted-guest" };
   }
-  const requested = Array.isArray(payload?.filePaths) ? payload.filePaths.slice(0, 5) : [];
-  const fileTypes = Array.isArray(payload?.fileTypes) ? payload.fileTypes.map((value) => String(value || "")) : [];
-  const fileNames = Array.isArray(payload?.fileNames) ? payload.fileNames.map((value) => String(value || "")) : [];
-  const files = [];
-  for (const candidate of requested) {
-    const inspection = inspectShellAttachmentPath(candidate);
-    if (inspection.allowed) {
-      try { files.push(fs.realpathSync(candidate)); } catch (error) { /* skip unreadable */ }
-    }
+  const requested = Array.isArray(payload?.filePaths) ? payload.filePaths : [];
+  if (requested.length === 0 || requested.length > 5) {
+    return { ok: false, reason: "invalid-file-count" };
   }
-  if (!files.length) return { ok: false, reason: "no-valid-files" };
+  const fileEntries = [];
+  for (const candidate of requested) {
+    if (typeof candidate !== "string" || !candidate) {
+      return { ok: false, reason: "invalid-files" };
+    }
+    if (!inspectShellAttachmentPath(candidate).allowed) {
+      return { ok: false, reason: "invalid-files" };
+    }
+    let resolvedPath;
+    try {
+      resolvedPath = fs.realpathSync(candidate);
+    } catch (error) {
+      return { ok: false, reason: "invalid-files" };
+    }
+    if (!getAttachmentKindForFileName(resolvedPath)) {
+      return { ok: false, reason: "unsupported-file-type" };
+    }
+    fileEntries.push({
+      path: resolvedPath,
+      type: getAttachmentMimeType(resolvedPath),
+    });
+  }
 
-  const extension = (name) => {
-    const dot = String(name).lastIndexOf(".");
-    return dot >= 0 ? String(name).slice(dot).toLowerCase() : "";
-  };
   const inputAcceptsFiles = (input) => {
     if (input.disabled) return false;
-    if (files.length > 1 && input.multiple !== true) return false;
+    if (fileEntries.length > 1 && input.multiple !== true) return false;
     const tokens = String(input.accept || "").split(",").map((token) => token.trim().toLowerCase()).filter(Boolean);
     if (!tokens.length) return true;
-    return files.every((filePath, index) => {
-      const type = (fileTypes[index] || "").toLowerCase();
-      const suffix = extension(fileNames[index] || filePath);
+    return fileEntries.every((entry) => {
+      const suffix = path.extname(entry.path).toLowerCase();
       return tokens.some((token) => (
         token === "*/*"
-        || token === type
-        || (token.endsWith("/*") && type.startsWith(token.slice(0, -1)))
+        || token === entry.type
+        || (token.endsWith("/*") && entry.type.startsWith(token.slice(0, -1)))
         || (token.startsWith(".") && token === suffix)
       ));
     });
@@ -698,8 +1121,11 @@ ipcMain.handle("attachments:upload-to-guest", async (event, payload) => {
     for (let index = 0; index < nodeIds.length; index += 1) {
       if (!inputAcceptsFiles(inputs[index] || {})) continue;
       try {
-        await guest.debugger.sendCommand("DOM.setFileInputFiles", { files, nodeId: nodeIds[index] });
-        return { ok: true, fileCount: files.length, inputCount: nodeIds.length, inputIndex: index };
+        await guest.debugger.sendCommand("DOM.setFileInputFiles", {
+          files: fileEntries.map((entry) => entry.path),
+          nodeId: nodeIds[index],
+        });
+        return { ok: true, fileCount: fileEntries.length, inputCount: nodeIds.length, inputIndex: index };
       } catch (error) {
         // Try the next compatible input.
       }
@@ -721,4 +1147,24 @@ ipcMain.on("take-screenshot", (event) => {
   screenshots.startCapture().catch(() => {
     console.error("Unable to start screenshot capture");
   });
+});
+
+// Magpie bridge IPC. Every handler re-checks the sender, and the bridge never
+// accepts a host or a URL from the renderer: it only dials loopback, on the
+// port magpie's own settings.json names.
+ipcMain.handle("magpie:status", (event) => {
+  if (!isTrustedShellSender(event)) return { running: false, reason: "untrusted-sender" };
+  return magpieStatus();
+});
+
+ipcMain.handle("magpie:models", (event) => {
+  if (!isTrustedShellSender(event)) return { ok: false, models: [], reason: "untrusted-sender" };
+  return magpieModels();
+});
+
+ipcMain.handle("magpie:chat", (event, payload) => magpieChat(event, payload));
+
+ipcMain.handle("magpie:cancel", (event, requestId) => {
+  if (!isTrustedShellSender(event)) return false;
+  return magpieCancel(requestId);
 });

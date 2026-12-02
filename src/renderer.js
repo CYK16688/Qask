@@ -37,11 +37,22 @@ const ATTACHMENT_KINDS = {
   document: "document",
 };
 
+const ATTACHMENT_SUPPORTED_EXTENSIONS = {
+  image: new Set(["png", "jpg", "jpeg", "gif", "webp"]),
+  audio: new Set(["webm", "ogg", "mp3", "wav", "m4a", "aac", "flac"]),
+  document: new Set(["pdf"]),
+};
+
 function getAttachmentKind(type = "") {
   if (type.startsWith("image/")) return ATTACHMENT_KINDS.image;
   if (type.startsWith("audio/")) return ATTACHMENT_KINDS.audio;
   if (type === "application/pdf") return ATTACHMENT_KINDS.document;
   return null;
+}
+
+function isSupportedAttachmentFileName(kind, name = "") {
+  const extension = String(name).toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] || "";
+  return ATTACHMENT_SUPPORTED_EXTENSIONS[kind]?.has(extension) === true;
 }
 
 function getAttachmentLimit(kind) {
@@ -60,9 +71,14 @@ function hasSensitiveLocalFileName(name = "") {
   return /(?:^|[-_.])(github|git[-_.]?(?:token|credential|config)|token|secret|password|passwd|credential|id_rsa|id_ed25519)(?:[-_.]|$)/i.test(baseName);
 }
 
-function validateAttachmentMeta(file, existingEntries = []) {
-  const kind = getAttachmentKind(file?.type || "");
+function validateAttachmentMeta(file, existingEntries = [], inspectedKind = null) {
+  const kind = Object.values(ATTACHMENT_KINDS).includes(inspectedKind)
+    ? inspectedKind
+    : getAttachmentKind(file?.type || "");
   if (!file || !kind) return { valid: false, reason: "仅支持图片、音频和 PDF 附件" };
+  if (!inspectedKind && !isSupportedAttachmentFileName(kind, file.name)) {
+    return { valid: false, reason: "该文件扩展名不在支持的图片、音频或 PDF 格式内" };
+  }
   if (hasSensitiveLocalFileName(file.name)) return { valid: false, reason: "为保护本地 GitHub 与凭据数据，不能添加隐藏或敏感文件" };
   if (!Number.isFinite(file.size) || file.size <= 0) return { valid: false, reason: "附件为空或无法读取" };
   if (file.size > getAttachmentLimit(kind)) return { valid: false, reason: `${kind === ATTACHMENT_KINDS.image ? "图片" : kind === ATTACHMENT_KINDS.audio ? "音频" : "PDF"} 超过大小限制` };
@@ -90,6 +106,7 @@ function summarizeBroadcastResults(results = []) {
     filled: entries.filter((entry) => entry?.status === BROADCAST_STATUS.success && entry?.attemptedAutoSend !== true).length,
     attachmentOnly: entries.filter((entry) => entry?.status === BROADCAST_STATUS.partial).length,
     pending: entries.filter((entry) => entry?.status === BROADCAST_STATUS.pending).length,
+    skipped: entries.filter((entry) => entry?.status === BROADCAST_STATUS.skipped).length,
     timedOut: entries.filter(isTimedOutResult).length,
     failed: entries.filter((entry) => entry?.status === BROADCAST_STATUS.error && !isTimedOutResult(entry)).length,
   };
@@ -102,6 +119,10 @@ function createBroadcastSnapshot(panelStates, activeCount, text, attachmentPaylo
       panelState,
       modelId: panelState?.modelId || null,
       webview: panelState?.webview || null,
+      ...(panelState?.kind === "magpie" && {
+        magpieModelId: panelState.magpieModelId || "",
+        magpieView: panelState.magpieView,
+      }),
       label: getPanelLabel(panelState),
     }));
   return {
@@ -227,6 +248,7 @@ const BROADCAST_STATUS = {
   success: "success",
   partial: "partial",
   pending: "pending",
+  skipped: "skipped",
   error: "error",
 };
 
@@ -1413,6 +1435,7 @@ async function inspectSelectedAttachments(files) {
   const approved = [];
   const rejected = [];
   const paths = new Map();
+  const kinds = new Map();
   const inspect = window.qask?.attachments?.inspect;
   for (const file of Array.from(files || [])) {
     try {
@@ -1421,19 +1444,23 @@ async function inspectSelectedAttachments(files) {
         continue;
       }
       const inspection = await inspect(file);
-      if (inspection?.allowed === true) {
+      const attachmentKind = inspection?.attachmentKind;
+      if (inspection?.allowed === true
+        && typeof attachmentKind === "string"
+        && attachmentKind) {
         approved.push(file);
+        kinds.set(file, attachmentKind);
         if (typeof inspection.filePath === "string" && inspection.filePath) {
           paths.set(file, inspection.filePath);
         }
       } else {
-        rejected.push({ file, reason: inspection?.reason || "local-data-boundary" });
+        rejected.push({ file, reason: inspection?.reason || "unsupported-file-type" });
       }
     } catch {
       rejected.push({ file, reason: "local-data-boundary" });
     }
   }
-  return { approved, rejected, paths };
+  return { approved, rejected, paths, kinds };
 }
 
 function setRecordingControls(isRecording) {
@@ -1590,8 +1617,8 @@ async function finalizeRecordingSession(session) {
   }
 }
 
-async function addAttachment(file, source = "local", filePath = null) {
-  const validation = validateAttachmentMeta(file, Array.from(attachments.values()));
+async function addAttachment(file, source = "local", filePath = null, inspectedKind = null) {
+  const validation = validateAttachmentMeta(file, Array.from(attachments.values()), inspectedKind);
   if (!validation.valid) {
     logStatus(validation.reason, "error");
     return null;
@@ -1615,6 +1642,9 @@ function markAttachmentSaved(entry, saved) {
   if (!entry || !saved) return;
   entry.savedFileName = saved.fileName;
   entry.savedPathLabel = saved.displayPath;
+  if (!entry.filePath && typeof saved.filePath === "string" && saved.filePath) {
+    entry.filePath = saved.filePath;
+  }
 }
 
 async function persistAttachmentFile(file, kind) {
@@ -2025,6 +2055,17 @@ function registerModel(model, { replace = false } = {}) {
     composeMessageScript: model.composeMessageScript || buildGenericScript,
     allowAutoSend: origin === "default" || Boolean(model.allowAutoSend),
   };
+  // A magpie entry is not a website: it has no URL and nothing is injected into
+  // it. Its panel draws the reply itself from the gateway's stream, so the
+  // origin and injection checks that guard a guest webview do not apply.
+  if (normalized.kind === "magpie") {
+    normalized.allowedOrigins = [];
+    normalized.injectableOrigins = [];
+    modelRegistry.set(model.id, normalized);
+    syncModelOrder();
+    if (panels.length > 0) refreshModelList();
+    return true;
+  }
   normalized.allowedOrigins = getAllowedOrigins(normalized);
   normalized.injectableOrigins = getInjectableOrigins(normalized);
   if (!normalized.allowedOrigins.length || !normalized.injectableOrigins.length) {
@@ -2049,6 +2090,12 @@ function removeModel(modelId) {
   }
   const model = modelRegistry.get(modelId);
   const label = model?.label ?? modelId;
+  if (model?.kind === "magpie") {
+    // The bridge slot is not a website the user added: it is how a magpie
+    // panel reaches the layout, so it is not removable like one.
+    logStatus("Magpie 通道由 Qask 提供，不能像网站一样删除", "info");
+    return;
+  }
   if (model?.origin === "default") {
     // Built-ins are re-registered at startup, so remember the removal and skip
     // it next launch; the restore button can bring it back without losing data.
@@ -2062,6 +2109,11 @@ function removeModel(modelId) {
     if (panelState.modelId === modelId) {
       panelState.modelId = null;
       swapWebview(panelState, null);
+      if (panelState.magpieView) {
+        panelState.magpieView.remove();
+        panelState.magpieView = null;
+      }
+      panelState.kind = "web";
     }
   });
   persistCustomModels();
@@ -2433,6 +2485,378 @@ function traceLayoutState(stage, extra = {}) {
   }));
 }
 
+// ---------------------------------------------------------------------------
+// Magpie panels
+//
+// A magpie panel is not a website. It has no webview and nothing is injected
+// into it: it draws its own transcript and streams replies from magpie's
+// gateway through the main-process bridge. Each panel owns one magpie model
+// id, picked from magpie's own catalog in the panel's header, so two panels
+// can be the same question against two different models.
+//
+// The entry in the sidebar's model list is a single shared "Magpie" slot,
+// which is what places the panel in the layout. The model behind it is per
+// panel, so a dozen configured models never flood the sidebar.
+// ---------------------------------------------------------------------------
+const MAGPIE_MODEL_ID = "magpie";
+const magpieCatalog = { loaded: false, loading: false, models: [], error: "", running: false, port: 0, version: "" };
+const magpieChatListeners = new Set();
+
+function isMagpiePanel(panelState) {
+  return Boolean(panelState && panelState.kind === "magpie");
+}
+
+function magpieDefaultModelId() {
+  return magpieCatalog.models[0]?.id || "";
+}
+
+function magpieModelLabel(modelId) {
+  if (!modelId) return "未选择模型";
+  return magpieCatalog.models.find((model) => model.id === modelId)?.id || modelId;
+}
+
+// magpieRefreshCatalog asks the bridge once, and repaints every picker after.
+async function magpieRefreshCatalog() {
+  if (magpieCatalog.loading) return magpieCatalog;
+  magpieCatalog.loading = true;
+  try {
+    const bridge = window.qask?.magpie;
+    if (!bridge) {
+      magpieCatalog.error = "当前版本没有 magpie 桥接";
+      return magpieCatalog;
+    }
+    const status = await bridge.status();
+    magpieCatalog.running = Boolean(status?.running);
+    magpieCatalog.port = Number(status?.port) || 0;
+    magpieCatalog.version = String(status?.version || "");
+    if (!status?.running) {
+      magpieCatalog.models = [];
+      magpieCatalog.error = status?.reason === "not-magpie"
+        ? "端口上的服务不是 magpie"
+        : (status?.reason === "settings-unreadable" ? "magpie 的设置文件无法读取" : "未检测到运行中的 magpie");
+      magpieCatalog.loaded = true;
+      return magpieCatalog;
+    }
+    const models = await bridge.models();
+    if (!models?.ok) {
+      magpieCatalog.models = [];
+      magpieCatalog.error = models?.reason === "not-magpie"
+        ? "magpie 的模型接口不可用"
+        : (models?.detail || "无法读取 magpie 的模型列表");
+      magpieCatalog.loaded = true;
+      return magpieCatalog;
+    }
+    magpieCatalog.models = Array.isArray(models.models) ? models.models : [];
+    magpieCatalog.error = magpieCatalog.models.length ? "" : "magpie 里还没有启用任何模型";
+    magpieCatalog.loaded = true;
+    return magpieCatalog;
+  } finally {
+    magpieCatalog.loading = false;
+    [...panels, ...parkedPanels].forEach((panelState) => {
+      if (isMagpiePanel(panelState)) {
+        paintMagpieModelPicker(panelState);
+        paintMagpieEmptyState(panelState);
+      }
+    });
+    refreshModelList();
+  }
+}
+
+// ensureMagpieBridge subscribes once to the streaming events the main process
+// sends, and hands each one to the panel that asked for it.
+let magpieBridgeSubscribed = false;
+function ensureMagpieBridge() {
+  if (magpieBridgeSubscribed) return;
+  const bridge = window.qask?.magpie;
+  if (!bridge?.onChatEvent) return;
+  magpieBridgeSubscribed = true;
+  bridge.onChatEvent((payload) => {
+    for (const listener of magpieChatListeners) listener(payload);
+  });
+}
+
+function paintMagpieModelPicker(panelState) {
+  const select = panelState?.magpieSelect;
+  if (!select) return;
+  select.innerHTML = "";
+  const models = magpieCatalog.models;
+  if (!models.length) {
+    const option = document.createElement("option");
+    option.value = "";
+    option.textContent = magpieCatalog.running ? "没有可用模型" : "未连接 magpie";
+    select.appendChild(option);
+    select.disabled = true;
+    return;
+  }
+  select.disabled = Boolean(panelState.magpiePending);
+  // Group a routing group apart from a plain model: the two read differently
+  // to a user, and a group is magpie's own construct.
+  const plain = models.filter((model) => !model.isGroup);
+  const groups = models.filter((model) => model.isGroup);
+  const addGroup = (label, rows) => {
+    if (!rows.length) return;
+    const optgroup = document.createElement("optgroup");
+    optgroup.label = label;
+    rows.forEach((model) => {
+      const option = document.createElement("option");
+      option.value = model.id;
+      option.textContent = model.name && model.name !== model.id
+        ? `${model.name} · ${model.id}`
+        : model.id;
+      optgroup.appendChild(option);
+    });
+    select.appendChild(optgroup);
+  };
+  addGroup("模型", plain);
+  addGroup("路由组", groups);
+  if (panelState.magpieModelId) select.value = panelState.magpieModelId;
+}
+
+function paintMagpieEmptyState(panelState) {
+  const empty = panelState?.magpieEmpty;
+  if (!empty) return;
+  const hasTurns = Boolean(panelState.magpiePending || panelState.magpieTranscript?.childElementCount);
+  empty.hidden = hasTurns;
+}
+
+function magpieAppendMessage(panelState, role, text = "") {
+  const list = panelState?.magpieTranscript;
+  if (!list) return null;
+  const row = document.createElement("article");
+  row.className = `magpie-message magpie-message-${role}`;
+  const meta = document.createElement("p");
+  meta.className = "magpie-message-meta";
+  meta.textContent = role === "user" ? "你" : "模型";
+  const body = document.createElement("div");
+  body.className = "magpie-message-body";
+  body.textContent = text;
+  row.append(meta, body);
+  list.appendChild(row);
+  list.scrollTop = list.scrollHeight;
+  return body;
+}
+
+function setMagpieStatus(panelState, text, level = "info") {
+  const status = panelState?.magpieStatus;
+  if (!status) return;
+  status.textContent = text || "";
+  status.dataset.level = level;
+  status.hidden = !text;
+}
+
+function setMagpieUsage(panelState, usage) {
+  const el = panelState?.magpieUsage;
+  if (!el) return;
+  if (!usage || (!usage.prompt && !usage.completion)) {
+    el.hidden = true;
+    el.textContent = "";
+    return;
+  }
+  el.hidden = false;
+  el.textContent = `${usage.prompt} 提示 · ${usage.completion} 输出`;
+}
+
+// magpieSendToPanel sends the turn: the panel's own history plus the new
+// question, over the bridge. Only this panel's request id is answered here.
+async function magpieSendToPanel(panelState, text) {
+  const model = panelState.magpieModelId;
+  const view = panelState.magpieView;
+  const bridge = window.qask?.magpie;
+  if (!bridge) {
+    setMagpieStatus(panelState, "当前版本没有 magpie 桥接", "error");
+    return { panel: getPanelLabel(panelState), status: BROADCAST_STATUS.error, message: "没有 magpie 桥接" };
+  }
+  if (!magpieCatalog.running) {
+    await magpieRefreshCatalog();
+  }
+  if (!panels.includes(panelState) || panelState.kind !== "magpie" ||
+      panelState.magpieModelId !== model || panelState.magpieView !== view) {
+    return { panel: model || "Magpie", status: BROADCAST_STATUS.skipped, message: "发送目标已变化；为保护内容已取消本次发送" };
+  }
+  if (!magpieCatalog.running) {
+    setMagpieStatus(panelState, magpieCatalog.error || "未连接 magpie", "error");
+    return { panel: getPanelLabel(panelState), status: BROADCAST_STATUS.error, message: magpieCatalog.error || "未连接 magpie" };
+  }
+  if (!model) {
+    setMagpieStatus(panelState, "请先在面板顶部选择一个模型", "error");
+    return { panel: getPanelLabel(panelState), status: BROADCAST_STATUS.error, message: "未选择模型" };
+  }
+  if (panelState.magpiePending) {
+    return { panel: getPanelLabel(panelState), status: BROADCAST_STATUS.pending, message: "该面板正在回答上一条问题" };
+  }
+  const requestId = `magpie-${randomIdFragment()}`;
+  const userMessage = { role: "user", content: text };
+  const messages = [...panelState.magpieMessages, userMessage];
+  let answerText = "";
+  panelState.magpiePending = requestId;
+  panelState.magpieReply = undefined;
+  paintMagpieEmptyState(panelState);
+  panelState.zoomFactor = panelState.zoomFactor || 1;
+  magpieAppendMessage(panelState, "user", text);
+  const body = magpieAppendMessage(panelState, "assistant", "");
+  const startedAt = performance.now();
+  setMagpieStatus(panelState, "正在回答…", "info");
+  setMagpieUsage(panelState, null);
+  setMagpieBusy(panelState, true);
+
+  const finish = ({ usage, error, aborted }) => {
+    if (panelState.magpiePending !== requestId) return;
+    panelState.magpiePending = null;
+    setMagpieBusy(panelState, false);
+    const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+    if (error) {
+      const failed = magpieAppendMessage(panelState, "error", error);
+      failed.classList.add("magpie-message-failed");
+      setMagpieStatus(panelState, error, "error");
+      return;
+    }
+    if (aborted) {
+      setMagpieStatus(panelState, `已停止 · ${elapsed} 秒`, "info");
+      return;
+    }
+    if (answerText.trim()) {
+      panelState.magpieMessages.push(userMessage, { role: "assistant", content: answerText });
+      panelState.magpieReply = { requestId, model, text: answerText };
+    }
+    setMagpieUsage(panelState, usage);
+    setMagpieStatus(panelState, `完成 · ${elapsed} 秒`, "success");
+  };
+
+  const listener = (payload) => {
+    if (payload?.requestId !== requestId) return;
+    if (payload.type === "chunk") {
+      if (panelState.magpiePending === requestId && payload.text) {
+        answerText += payload.text;
+        if (body) body.textContent = answerText;
+        const list = panelState.magpieTranscript;
+        if (list) list.scrollTop = list.scrollHeight;
+      }
+      return;
+    }
+    if (payload.type === "done") {
+      magpieChatListeners.delete(listener);
+      if (!payload.ok) {
+        const reason = payload.reason;
+        finish({
+          aborted: reason === "aborted",
+          error: reason === "aborted"
+            ? ""
+            : (payload.message || (reason === "no-settings" ? "magpie 没有就绪" : "这条请求失败了")),
+        });
+        return;
+      }
+      finish({ usage: payload.usage });
+    }
+  };
+  magpieChatListeners.add(listener);
+
+  let started;
+  try {
+    started = await bridge.chat({ requestId, model, messages });
+  } catch (error) {
+    magpieChatListeners.delete(listener);
+    const message = "未能确认 Magpie 是否收到请求，请在面板内核对。";
+    finish({ error: message });
+    return { panel: model, status: BROADCAST_STATUS.error, timedOut: true, message };
+  }
+  if (!started?.ok || started.started === false) {
+    magpieChatListeners.delete(listener);
+    const message = started?.reason === "untrusted-sender" ? "请求被拒绝" : "无法开始 Magpie 请求";
+    finish({ error: message });
+    return { panel: model, status: BROADCAST_STATUS.error, message };
+  }
+  return { panel: model, status: BROADCAST_STATUS.success, attemptedAutoSend: true, requestId, message: "已向 Magpie 提交请求" };
+}
+
+function setMagpieBusy(panelState, busy) {
+  panelState.root.dataset.magpieBusy = busy ? "true" : "false";
+  if (panelState.magpieSelect) panelState.magpieSelect.disabled = busy || !magpieCatalog.models.length;
+  if (panelState.magpieStopButton) {
+    panelState.magpieStopButton.hidden = !busy;
+  }
+}
+
+function cancelMagpiePanel(panelState) {
+  const requestId = panelState?.magpiePending;
+  if (!requestId) return;
+  void Promise.resolve(window.qask?.magpie?.cancel?.(requestId)).catch(() => {});
+}
+
+function createMagpiePanelView(panelState) {
+  const view = document.createElement("div");
+  view.className = "magpie-panel";
+
+  const header = document.createElement("div");
+  header.className = "magpie-toolbar";
+  const select = document.createElement("select");
+  select.className = "magpie-model-select";
+  select.setAttribute("aria-label", "选择此面板使用的模型");
+  const stopButton = document.createElement("button");
+  stopButton.type = "button";
+  stopButton.className = "magpie-stop-button";
+  stopButton.textContent = "停止";
+  stopButton.hidden = true;
+  header.append(select, stopButton);
+
+  const transcript = document.createElement("div");
+  transcript.className = "magpie-transcript";
+  transcript.setAttribute("role", "log");
+  transcript.setAttribute("aria-live", "polite");
+
+  const empty = document.createElement("p");
+  empty.className = "magpie-empty";
+  empty.textContent = "在下方输入问题，这里会显示该模型的回答。";
+  transcript.appendChild(empty);
+
+  const footer = document.createElement("div");
+  footer.className = "magpie-footbar";
+  const usage = document.createElement("span");
+  usage.className = "magpie-usage";
+  usage.hidden = true;
+  const status = document.createElement("span");
+  status.className = "magpie-panel-status";
+  status.hidden = true;
+  footer.append(usage, status);
+
+  view.append(header, transcript, footer);
+  panelState.magpieSelect = select;
+  panelState.magpieTranscript = transcript;
+  panelState.magpieEmpty = empty;
+  panelState.magpieUsage = usage;
+  panelState.magpieStatus = status;
+  panelState.magpieStopButton = stopButton;
+  if (!Array.isArray(panelState.magpieMessages)) panelState.magpieMessages = [];
+
+  select.addEventListener("change", () => {
+    if (panelState.magpiePending) {
+      select.value = panelState.magpieModelId;
+      return;
+    }
+    panelState.magpieModelId = select.value;
+    paintMagpieEmptyState(panelState);
+  });
+  stopButton.addEventListener("click", () => cancelMagpiePanel(panelState));
+
+  ensureMagpieBridge();
+  paintMagpieModelPicker(panelState);
+  if (!magpieCatalog.loaded) {
+    magpieRefreshCatalog().then(() => {
+      if (!panelState.magpieModelId) panelState.magpieModelId = magpieDefaultModelId();
+      paintMagpieModelPicker(panelState);
+    });
+  } else if (!panelState.magpieModelId) {
+    panelState.magpieModelId = magpieDefaultModelId();
+    paintMagpieModelPicker(panelState);
+  }
+  return view;
+}
+
+// randomIdFragment is a small local id for a request. It never leaves this
+// process pair and carries nothing of the conversation.
+function randomIdFragment() {
+  return Math.random().toString(36).slice(2, 10);
+}
+
 function loadModel(panelState, modelId) {
   const config = modelRegistry.get(modelId);
 
@@ -2440,6 +2864,33 @@ function loadModel(panelState, modelId) {
     console.error(`模型配置未找到: ${modelId}`);
     return;
   }
+
+  if (panelState.magpieView) {
+    cancelMagpiePanel(panelState);
+    panelState.magpiePending = null;
+    panelState.magpieMessages = [];
+    panelState.magpieReply = undefined;
+    panelState.magpieView.remove();
+    panelState.magpieView = null;
+    delete panelState.root.dataset.magpieBusy;
+  }
+  if (config.kind === "magpie") {
+    panelState.kind = "magpie";
+    swapWebview(panelState, null);
+    panelState.root.removeAttribute("aria-label");
+    if (panelState.siteChip) {
+      panelState.siteChip.hidden = true;
+      panelState.siteChip.textContent = "";
+    }
+    panelState.magpieView = createMagpiePanelView(panelState);
+    panelState.viewWrapper.appendChild(panelState.magpieView);
+    panelState.ready = true;
+    updatePanelLoadState(panelState, "ready");
+    hidePanelStateOverlay(panelState);
+    return;
+  }
+
+  panelState.kind = "web";
 
   if (!config.url) {
     console.error(`模型 ${modelId} 没有 URL 配置`);
@@ -2664,6 +3115,11 @@ function getPanelLabel(panelState) {
   if (!panelState.modelId) {
     return panelState.id;
   }
+  // A magpie panel is named by the magpie model it is showing, not by the
+  // shared sidebar slot: two of them must be tellable apart in the status bar.
+  if (panelState.kind === "magpie") {
+    return panelState.magpieModelId || "Magpie";
+  }
   return modelRegistry.get(panelState.modelId)?.label ?? panelState.modelId;
 }
 
@@ -2690,6 +3146,26 @@ function buildDispatchFailureHint(usingFallback) {
 async function dispatchMessage(panelState, text, attachmentManifest = [], { fillOnly = false } = {}) {
   if (!panelState.modelId) {
     return { panel: getPanelLabel(panelState), status: BROADCAST_STATUS.error, message: "未选择模型" };
+  }
+  // A magpie panel answers over the gateway, not through a guest page, so it
+  // is dispatched before any of the webview checks below apply. `kind` is read
+  // directly: this function is also sliced out and run on its own by the
+  // dispatch tests, so it must not depend on a helper defined beside it.
+  if (panelState.kind === "magpie") {
+    if (fillOnly) {
+      return { panel: getPanelLabel(panelState), status: BROADCAST_STATUS.skipped, message: "Magpie 不支持仅填入，本次没有发送。" };
+    }
+    if (attachmentManifest.length) {
+      return {
+        panel: getPanelLabel(panelState),
+        status: BROADCAST_STATUS.error,
+        message: "magpie 面板暂不支持附件；请移除附件后重试",
+      };
+    }
+    if (!text.trim()) {
+      return { panel: getPanelLabel(panelState), status: BROADCAST_STATUS.error, message: "内容为空" };
+    }
+    return magpieSendToPanel(panelState, text);
   }
   if (!panelState.webview) {
     return { panel: getPanelLabel(panelState), status: BROADCAST_STATUS.error, message: "窗口尚未加载" };
@@ -2731,41 +3207,50 @@ async function dispatchMessage(panelState, text, attachmentManifest = [], { fill
     ? attachmentManifest.map((item) => attachments.get(item.id)?.filePath).filter(Boolean)
     : [];
   let autoUploaded = false;
-  let attachmentUploadFailed = false;
-  if (hasAttachments
-    && appSettings.autoUploadAttachments
-    && attachmentPaths.length === attachmentManifest.length) {
-    let guestId = null;
-    try {
-      guestId = panelState.webview.getWebContentsId?.() ?? null;
-    } catch (error) {
-      guestId = null;
+  if (hasAttachments && appSettings.autoUploadAttachments) {
+    const attachmentPathsAvailable = attachmentPaths.length === attachmentManifest.length;
+    let upload = null;
+    if (attachmentPathsAvailable) {
+      let guestId = null;
+      try {
+        guestId = panelState.webview.getWebContentsId?.() ?? null;
+      } catch (error) {
+        guestId = null;
+      }
+      upload = guestId
+        ? await window.qask?.attachments?.uploadToGuest?.({
+          webContentsId: guestId,
+          filePaths: attachmentPaths,
+        })
+        : null;
     }
-    const upload = guestId
-      ? await window.qask?.attachments?.uploadToGuest?.({
-        webContentsId: guestId,
-        filePaths: attachmentPaths,
-        fileTypes: attachmentManifest.map((item) => item.type || ""),
-        fileNames: attachmentManifest.map((item) => item.name || ""),
-      })
-      : null;
     if (!upload?.ok) {
-      attachmentUploadFailed = true;
-    } else {
-      autoUploaded = true;
+      // Fail closed: text is not filled or sent when the file was not placed in
+      // the site's own upload control. The draft and local queue stay intact.
+      return {
+        panel: config.label,
+        status: BROADCAST_STATUS.error,
+        message: attachmentPathsAvailable
+          ? "附件自动上传失败；文字未发送，请在该网页手动上传后重试"
+          : "本地附件路径不可用；文字未发送，请移除附件后重新添加",
+        hint: attachmentPathsAvailable
+          ? "网站可能没有可识别的文件输入、文件类型不匹配，或页面结构已变化"
+          : "附件文件不在可验证的本地路径中，无法放入网页上传控件",
+        attemptedAutoSend: false,
+        attachmentUploadFailed: true,
+        attachments: buildManualAttachmentReport(attachmentManifest),
+      };
     }
+    autoUploaded = true;
     // Give the site time to finish its upload preview before sending text.
     await new Promise((resolve) => setTimeout(resolve, getAttachmentUploadSettleMs(attachmentManifest)));
   }
-  // Attachment bytes never enter the guest script. Text can still ride the
-  // normal adapter; the result says whether the files were placed in the site's
-  // file input or still need a manual upload.
+  // Attachment bytes never enter the guest script. Text rides the normal
+  // adapter only after the file was accepted above or auto-upload is disabled.
   const attachmentHint = hasAttachments
     ? (autoUploaded
       ? "；附件已填入网页上传控件，请确认预览"
-      : attachmentUploadFailed
-        ? "；附件自动上传失败，请在该网页手动上传"
-        : "；附件仍在本机，请在各网页手动上传")
+      : "；附件仍在本机，请在各网页手动上传")
     : "";
   const usingFallback = (config.composeMessageScript === buildGenericScript);
   const script = buildOriginGuardedScript(
@@ -2810,7 +3295,6 @@ async function dispatchMessage(panelState, text, attachmentManifest = [], { fill
         autoSent: result.autoSent === true,
         attemptedAutoSend: result.autoSent === true,
         attachmentUploaded: autoUploaded,
-        attachmentUploadFailed,
       };
     }
     return {
@@ -2861,11 +3345,12 @@ function logBroadcastSummary(results) {
   const filledCount = summary.filled;
   const attachmentCount = summary.attachmentOnly;
   const pendingCount = summary.pending;
+  const skippedCount = summary.skipped;
   const timedOutCount = summary.timedOut;
   const errorCount = summary.failed;
 
   if (attemptedCount > 0) {
-    logStatus(`已尝试触发 ${attemptedCount} 个网页发送`, "success");
+    logStatus(`已尝试触发 ${attemptedCount} 个面板发送`, "success");
   }
   if (filledCount > 0) {
     logStatus(`已填充 ${filledCount} 个网页输入框，请在网页中确认发送`, "info");
@@ -2879,12 +3364,15 @@ function logBroadcastSummary(results) {
   if (pendingCount > 0) {
     logStatus(`${pendingCount} 个面板仍在处理上一条消息，本轮已跳过`, "info");
   }
+  if (skippedCount > 0) {
+    logStatus(`${skippedCount} 个面板已跳过，未发送`, "info");
+  }
   if (errorCount > 0) {
     logStatus(`${errorCount} 个模型发送失败`, "error");
   }
   if (summary.total > 0) {
     logStatus(
-      `本轮共 ${summary.total} 个面板：已尝试发送 ${attemptedCount} · 已填充 ${filledCount} · 待确认超时 ${timedOutCount} · 处理中跳过 ${pendingCount} · 需手动传附件 ${attachmentCount} · 失败 ${errorCount}`,
+      `本轮共 ${summary.total} 个面板：已尝试发送 ${attemptedCount} · 已填充 ${filledCount} · 待确认超时 ${timedOutCount} · 处理中跳过 ${pendingCount} · 其他跳过 ${skippedCount} · 需手动传附件 ${attachmentCount} · 失败 ${errorCount}`,
       errorCount > 0 ? "error" : "info",
     );
   }
@@ -2910,7 +3398,7 @@ function updateAttachmentLocalHint(message = null) {
   }
   attachmentLocalHint.hidden = false;
   attachmentLocalHint.textContent = message || (appSettings.autoUploadAttachments
-    ? "附件会尝试自动填入网页上传控件；若网站不支持，请在该网页中手动上传。"
+    ? "附件会先尝试自动填入网页上传控件；失败时该网页不会发送文字，可手动上传后重试。"
     : "附件只保存在本机：发送会发送文字，文件需在各网页中手动上传。");
 }
 
@@ -3109,11 +3597,13 @@ window.addEventListener("beforeunload", () => {
 async function addAttachmentFiles(files, source = "local") {
   const selected = Array.from(files || []);
   if (!selected.length) return 0;
-  const { approved, rejected, paths } = await inspectSelectedAttachments(selected);
+  const { approved, rejected, paths, kinds } = await inspectSelectedAttachments(selected);
   if (rejected.length) {
-    logStatus(`为保护本地 GitHub 与凭据数据，已拒绝 ${rejected.length} 个敏感或不可验证附件`, "error");
+    logStatus(`已拒绝 ${rejected.length} 个不支持、敏感或无法验证的附件`, "error");
   }
-  const entries = await Promise.all(approved.map((file) => addAttachment(file, source, paths.get(file))));
+  const entries = await Promise.all(approved.map((file) => (
+    addAttachment(file, source, paths.get(file), kinds.get(file))
+  )));
   const added = entries.filter(Boolean);
   if (added.length) {
     renderAttachmentPreview();
@@ -3310,7 +3800,7 @@ function setComparisonStatus(message, level = "info") {
 }
 
 function getActiveComparisonPanels() {
-  return panels.filter((panelState) => Boolean(panelState?.webview && panelState?.modelId));
+  return panels.filter((panelState) => panelState?.modelId && (panelState.webview || isMagpiePanel(panelState)));
 }
 
 function updateComparisonPrompt() {
@@ -3322,6 +3812,14 @@ function updateComparisonPrompt() {
 
 async function extractPanelAnswer(panelState) {
   const label = getPanelLabel(panelState);
+  if (isMagpiePanel(panelState)) {
+    const reply = panelState.magpieReply;
+    if (reply?.model === panelState.magpieModelId && reply?.text.trim()) {
+      return { panelId: panelState.id, label, ok: true, text: reply.text.slice(-COMPARISON_MAX_ANSWER_CHARS), requestId: reply.requestId };
+    }
+    return { panelId: panelState.id, label, ok: false, text: "",
+      reason: panelState.magpiePending ? "正在回答" : "当前模型暂无已完成的回答" };
+  }
   if (!panelState?.webview) {
     return { panelId: panelState?.id || "", label, ok: false, text: "", reason: "窗口尚未加载" };
   }
@@ -3410,13 +3908,17 @@ function renderComparisonAnswers() {
   populateComparisonSummarizer();
 }
 
+function canSummarizePanel(panelState) {
+  return Boolean(panelState?.ready && modelRegistry.get(panelState.modelId)?.allowAutoSend === true &&
+    (isMagpiePanel(panelState)
+      ? magpieCatalog.running && panelState.magpieModelId && !panelState.magpiePending
+      : panelState.webview));
+}
+
 function populateComparisonSummarizer() {
   if (!comparisonSummarizer) return;
   const previous = comparisonSummarizer.value;
-  const candidates = getActiveComparisonPanels().filter((panelState) => {
-    const config = modelRegistry.get(panelState.modelId);
-    return panelState.ready && config?.allowAutoSend === true;
-  });
+  const candidates = getActiveComparisonPanels().filter(canSummarizePanel);
   comparisonSummarizer.replaceChildren();
   candidates.forEach((panelState) => {
     const option = document.createElement("option");
@@ -3445,7 +3947,7 @@ async function refreshComparisonAnswers({ silent = false } = {}) {
   if (!active.length) {
     comparisonAnswersState = [];
     renderComparisonAnswers();
-    setComparisonStatus("当前没有活动面板。请先选择布局并等待网页加载。", "warning");
+    setComparisonStatus("当前没有活动面板。请先选择布局并等待面板就绪。", "warning");
     return;
   }
   comparisonAnswersRefreshing = true;
@@ -3459,7 +3961,7 @@ async function refreshComparisonAnswers({ silent = false } = {}) {
       setComparisonStatus(
         readable > 0
           ? `已读取 ${readable}/${comparisonAnswersState.length} 个面板的回答。`
-          : "未读取到回答；请确认网页中已有回答，或稍后重试。",
+          : "未读取到回答；请确认面板中已有回答，或稍后重试。",
         readable > 0 ? "success" : "warning",
       );
     }
@@ -3485,14 +3987,20 @@ function stopComparisonRefresh() {
   }
 }
 
-async function waitForSummaryAnswer(panelState, baselineText) {
+async function waitForSummaryAnswer(recipient, baselineText, requestId) {
+  const { panelState } = recipient;
   const startedAt = Date.now();
   let lastText = "";
   let stableReads = 0;
   while (Date.now() - startedAt < COMPARISON_SUMMARY_TIMEOUT_MS) {
     await new Promise((resolve) => setTimeout(resolve, COMPARISON_SUMMARY_POLL_MS));
-    if (comparisonDialog?.hasAttribute("hidden")) return lastText;
+    if (comparisonDialog?.hasAttribute("hidden") || !isCurrentBroadcastRecipient(recipient)) return lastText;
     const result = await extractPanelAnswer(panelState);
+    if (!isCurrentBroadcastRecipient(recipient)) return lastText;
+    if (requestId) {
+      if (result.requestId === requestId) return result.text;
+      if (panelState.magpiePending !== requestId) return "";
+    }
     if (!result.ok || !result.text || result.text === baselineText) {
       comparisonSummaryText.textContent = `正在让 ${getPanelLabel(panelState)} 生成总结…（${Math.round((Date.now() - startedAt) / 1000)} 秒）`;
       continue;
@@ -3517,17 +4025,18 @@ async function summarizeComparisonDifferences() {
     return;
   }
   const panelState = panels.find((candidate) => candidate.id === comparisonSummarizer?.value);
-  if (!panelState?.webview) {
+  if (!canSummarizePanel(panelState)) {
     setComparisonStatus("请选择一个可用的总结模型。", "warning");
     return;
   }
-  const config = modelRegistry.get(panelState.modelId);
   const prompt = buildDifferenceSummaryPrompt(answers, comparisonLastPrompt);
-  if (!config || !prompt) {
+  if (!prompt) {
     setComparisonStatus("无法生成总结提示词。", "warning");
     return;
   }
-  const label = getPanelLabel(panelState);
+  const snapshot = createBroadcastSnapshot([panelState], 1, prompt, []);
+  const [recipient] = snapshot.recipients;
+  const { label } = recipient;
   if (appSettings.confirmSummary) {
     const confirmed = window.confirm(
       `将把 ${answers.length} 段回答发送给“${label}”生成差异总结。回答中可能包含敏感内容，确定继续？`,
@@ -3540,22 +4049,16 @@ async function summarizeComparisonDifferences() {
   stopComparisonRefresh();
   if (comparisonSummary) comparisonSummary.hidden = false;
   comparisonSummaryText.textContent = `正在让 ${label} 生成总结…`;
-  setComparisonStatus("已发送总结请求，等待模型回答…", "info");
+  setComparisonStatus("正在发送总结请求…", "info");
   populateComparisonSummarizer();
   try {
     const baseline = await extractPanelAnswer(panelState);
-    const script = buildOriginGuardedScript(
-      (config.composeMessageScript || buildGenericScript)(prompt, config.allowAutoSend ? true : false, []),
-      config.injectableOrigins || [],
-    );
-    const result = await dispatchCoordinator.run(
-      panelState.webview,
-      () => panelState.webview.executeJavaScript(script, true),
-    );
-    if (!result || result.success !== true || result.skipped) {
+    const [result] = await dispatchSnapshotToPanels(snapshot);
+    if (result?.attemptedAutoSend !== true) {
       throw new Error("summary-send-failed");
     }
-    const summary = await waitForSummaryAnswer(panelState, baseline.ok ? baseline.text : "");
+    setComparisonStatus("已发送总结请求，等待模型回答…", "info");
+    const summary = await waitForSummaryAnswer(recipient, baseline.ok ? baseline.text : "", result.requestId);
     if (summary) {
       comparisonSummaryText.textContent = summary;
       setComparisonStatus("差异总结已生成；回答面板已冻结，点“刷新回答”可恢复实时读取。", "success");
@@ -3564,7 +4067,7 @@ async function summarizeComparisonDifferences() {
       setComparisonStatus("未能读取总结结果", "warning");
     }
   } catch (error) {
-    comparisonSummaryText.textContent = "总结生成失败；请检查该面板的登录/加载状态后重试。";
+    comparisonSummaryText.textContent = "总结生成失败；请到对应面板核对后重试。";
     setComparisonStatus("总结生成失败", "error");
   } finally {
     comparisonSummarizing = false;
@@ -3711,6 +4214,7 @@ function buildGeneratingCheckScript() {
 }
 
 async function isPanelGenerating(panelState) {
+  if (isMagpiePanel(panelState)) return Boolean(panelState.magpiePending);
   if (!panelState?.webview || !panelState.ready) return false;
   const config = modelRegistry.get(panelState.modelId);
   if (!config) return false;
@@ -3744,6 +4248,11 @@ async function waitForPanelsIdle(panelStates, onProgress) {
     await Promise.all((Array.isArray(panelStates) ? panelStates : []).map(async (panelState) => {
       const state = states.get(panelState.id);
       if (!state || state.idle) return;
+      if (isMagpiePanel(panelState)) {
+        state.idle = !panelState.magpiePending;
+        if (!state.idle) busy += 1;
+        return;
+      }
       const [answer, generating] = await Promise.all([
         extractPanelAnswer(panelState),
         isPanelGenerating(panelState),
@@ -3873,6 +4382,7 @@ function saveQueueEdit(item, value) {
     return;
   }
   item.text = nextText;
+  item.snapshot.text = nextText;
   queueEditingId = null;
   renderMessageQueue();
   logStatus("已更新排队消息", "success");
@@ -4077,7 +4587,7 @@ function enqueueMessage(text) {
     id: `queue-${Date.now()}-${queueSequence}`,
     text: normalized,
     statusText: "排队中",
-    snapshot: null,
+    snapshot: createBroadcastSnapshot(panels, activePanelCount, normalized, []),
     baselines: new Map(),
     results: null,
     waiting: false,
@@ -4092,11 +4602,19 @@ async function captureAnswerBaselines(recipients) {
   const baselines = new Map();
   await Promise.all((Array.isArray(recipients) ? recipients : []).map(async (recipient) => {
     const panelState = recipient?.panelState;
-    if (!panelState) return;
+    if (!isCurrentBroadcastRecipient(recipient)) return;
     const answer = await extractPanelAnswer(panelState);
     baselines.set(panelState.id, answer.ok ? answer.text : "");
   }));
   return baselines;
+}
+
+function isCurrentBroadcastRecipient(recipient) {
+  const { panelState, modelId, webview, magpieModelId, magpieView } = recipient;
+  return Boolean(panelState && panels.includes(panelState) && (panelState.modelId || null) === modelId &&
+    (panelState.webview || null) === webview && (magpieModelId === undefined
+      ? !isMagpiePanel(panelState)
+      : isMagpiePanel(panelState) && (panelState.magpieModelId || "") === magpieModelId && panelState.magpieView === magpieView));
 }
 
 async function dispatchSnapshotToPanels(snapshot, { fillOnly = false } = {}) {
@@ -4104,10 +4622,10 @@ async function dispatchSnapshotToPanels(snapshot, { fillOnly = false } = {}) {
     snapshot.recipients,
     (recipient) => {
       const panelState = recipient?.panelState;
-      if (!panelState || panelState.modelId !== recipient.modelId || panelState.webview !== recipient.webview) {
+      if (!isCurrentBroadcastRecipient(recipient)) {
         return Promise.resolve({
           panel: recipient?.label || getPanelLabel(panelState),
-          status: "error",
+          status: BROADCAST_STATUS.skipped,
           message: "发送目标已变化；为保护内容已取消本次发送",
         });
       }
@@ -4116,6 +4634,29 @@ async function dispatchSnapshotToPanels(snapshot, { fillOnly = false } = {}) {
     undefined,
     (recipient) => dispatchCoordinator.reset(recipient?.webview),
   );
+}
+
+async function deliverQueuedRecipients(item, skipBusyTargets) {
+  const { snapshot } = item;
+  let recipients = snapshot.recipients;
+  item.results = [];
+  queueSkipWaitRequested = false;
+  while (recipients.length && !queueSkipWaitRequested) {
+    for (const [id, baseline] of await captureAnswerBaselines(recipients)) item.baselines.set(id, baseline);
+    if (queueSkipWaitRequested) break;
+    const results = await dispatchSnapshotToPanels({ ...snapshot, recipients });
+    item.results = mergePendingBroadcastResults({recipients: snapshot.recipients, results: item.results}, recipients, results);
+    // Pending means the previous turn prevented any send. Accepted or uncertain
+    // recipients have already had their chance and must never receive it again.
+    recipients = recipients.filter((_, index) => results[index]?.status === BROADCAST_STATUS.pending &&
+      !results[index]?.attemptedAutoSend && !results[index]?.timedOut);
+    if (!recipients.length || skipBusyTargets || queueSkipWaitRequested) break;
+    item.waiting = true;
+    item.statusText = `等待 ${recipients.length} 个面板空闲后继续发送…`;
+    renderMessageQueue();
+    await new Promise((resolve) => setTimeout(resolve, QUEUE_ANSWER_POLL_MS));
+  }
+  if (recipients.length) logStatus("队列：已跳过仍忙且尚未发送的面板", "info");
 }
 
 async function waitForQueuedAnswers(item) {
@@ -4147,13 +4688,21 @@ async function waitForQueuedAnswers(item) {
     }
     let pending = 0;
     const pendingLabels = [];
-    await Promise.all(waitTargets.map(async ({ recipient }) => {
+    await Promise.all(waitTargets.map(async ({ recipient, result }) => {
       const key = recipient.panelState?.id || recipient.modelId;
       const state = states.get(key);
       if (!state || state.done) return;
       const panelState = recipient.panelState;
-      if (!panelState || panelState.webview !== recipient.webview || panelState.modelId !== recipient.modelId) {
+      if (!isCurrentBroadcastRecipient(recipient)) {
         state.done = true;
+        return;
+      }
+      if (result.requestId && isMagpiePanel(panelState)) {
+        state.done = panelState.magpiePending !== result.requestId;
+        if (!state.done) {
+          pending += 1;
+          pendingLabels.push(recipient.label || getPanelLabel(panelState));
+        }
         return;
       }
       const [answer, generating] = await Promise.all([
@@ -4206,11 +4755,12 @@ async function processMessageQueue() {
       item.waiting = false;
       renderMessageQueue();
       try {
-        if (!panels.length || activePanelCount <= 0) {
+        if (!item.snapshot.recipients.length) {
           logStatus("队列：当前没有活动面板，跳过该条消息", "error");
         } else {
           comparisonLastPrompt = item.text;
-          const activePanels = panels.slice(0, activePanelCount);
+          const activePanels = item.snapshot.recipients.filter(isCurrentBroadcastRecipient).map(recipient => recipient.panelState);
+          let skipBusyTargets = false;
           if (await areAnyPanelsGenerating(activePanels)) {
             item.waiting = true;
             item.statusText = "等待当前回答完成…";
@@ -4224,17 +4774,14 @@ async function processMessageQueue() {
             if (idleResult === "timeout") {
               logStatus("队列：等待当前回答超时，仍继续发送该条", "warning");
             } else if (idleResult === "skipped") {
-              logStatus("队列：已跳过当前等待，立即发送该条", "info");
+              skipBusyTargets = true;
+              logStatus("队列：已跳过当前等待，尝试向空闲面板发送", "info");
             }
           }
-          const snapshot = createBroadcastSnapshot(panels, activePanelCount, item.text, []);
-          item.snapshot = snapshot;
-          item.baselines = await captureAnswerBaselines(snapshot.recipients);
           logStatus(`队列：正在发送“${getQueueItemLabel(item)}”…`, "info");
-          const results = await dispatchSnapshotToPanels(snapshot);
-          item.results = results;
-          presentResults(results);
-          logBroadcastSummary(results);
+          await deliverQueuedRecipients(item, skipBusyTargets);
+          presentResults(item.results);
+          logBroadcastSummary(item.results);
           item.waiting = true;
           item.statusText = "已发送，等待回答完成…";
           renderMessageQueue();
@@ -4774,11 +5321,15 @@ broadcastForm.addEventListener("submit", async (event) => {
       const uploadFailures = results.filter((entry) => entry.attachmentUploadFailed === true);
       const uploadedCount = results.filter((entry) => entry.attachmentUploaded === true).length;
       if (uploadFailures.length) {
-        updateAttachmentLocalHint("有附件上传失败；请在这些网页中手动上传后再试。");
+        updateAttachmentLocalHint(
+          uploadFailures.length === results.length
+            ? "附件自动上传失败，文字未发送；请在这些网页手动上传附件后再试。"
+            : "有附件未能自动上传；对应网页未发送文字，请手动上传后再试。",
+        );
       }
       logStatus(
         uploadFailures.length
-          ? "部分附件上传失败；请在各网页自己的上传界面中选择、确认并手动上传。"
+          ? `${uploadFailures.length} 个网页的附件未自动上传，已跳过这些网页的文字发送；请先在网页自己的上传界面中确认附件，再重试发送。`
           : uploadedCount > 0
             ? "附件已填入网页上传控件；请确认各网页的附件预览后再发送。"
             : "附件未自动上传；请在各网页自己的上传界面中选择、确认并手动上传。",
@@ -4993,8 +5544,32 @@ persistedCustomModels.forEach((model) => {
 if (removedUnsafeCustomModel) {
   persistCustomModels();
 }
+// The single sidebar slot that places a magpie panel in the layout. The model
+// behind it is chosen per panel, so magpie's whole catalog never floods the
+// sidebar: one entry here, any number of models there.
+if (window.qask?.magpie) {
+  registerModel(
+    {
+      id: MAGPIE_MODEL_ID,
+      label: "Magpie",
+      kind: "magpie",
+      origin: "builtin-bridge",
+      allowAutoSend: true,
+    },
+    { replace: true },
+  );
+}
 modelOrder = normalizeModelOrder(persistedModelOrder, Array.from(modelRegistry.keys()));
 persistModelOrder();
 refreshModelList();
 selectLayout(currentLayout);
 logStatus("Qask 多模型桥接器已启动，请先登录各模型平台", "success");
+// Ask the bridge once at startup so the first magpie panel opens with its
+// picker already filled, and the sidebar can say whether magpie is up.
+if (window.qask?.magpie) {
+  magpieRefreshCatalog().then((catalog) => {
+    if (catalog.running) {
+      logStatus(`已连接 magpie ${catalog.version || ""}（${catalog.models.length} 个模型）`.trim(), "success");
+    }
+  });
+}

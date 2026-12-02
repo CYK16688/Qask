@@ -16,7 +16,7 @@ A local-first desktop workspace that turns the AI sites you already use into one
 
 [Why Qask](#why-qask) · [Tour](#a-tour-of-the-workspace) · [Install](#install) · [中文说明](#中文说明) · [Docs](docs/user-guide.md)
 
-[请外援 · DeepSeek Harness Desktop plugin](https://github.com/CYK16688/dsh-qask#readme)
+在 DSH 或 Pi 中并行开发与对比方案，请使用 [请外援 · Qask Workbench](https://github.com/CYK16688/dsh-qask#readme)。
 
 </div>
 
@@ -229,8 +229,8 @@ Qask is deliberately small and legible: **Electron 44**, vanilla HTML/CSS/JavaSc
 - **Webview isolation:** `nodeIntegration: false`, `contextIsolation: true`, `sandbox: true`; provider pages have no Node or preload access.
 - **Per-site sessions:** persistent `persist:<site>` partitions, isolated cookies and storage, no cross-site session sharing.
 - **Narrow IPC surface:** screenshot, microphone, attachments, theme, app metadata, and a tiny set of user-triggered helpers.
-- **HTTPS-origin gates:** host and guest both validate the exact origin before injecting text.
-- **Tested in the open:** CI runs the Node test suite and a layout smoke job; the local suite currently covers **211 tests**.
+- **HTTPS-origin gates:** host and guest both validate the exact origin before injecting text; guest-targeted clicks and attachment uploads also verify the provider partition and reject authentication-only origins.
+- **Tested in the open:** CI runs the Node test suite on Linux, macOS, and Windows plus a layout smoke job on Linux; the suite currently covers **225 tests**.
 
 ```bash
 npm test
@@ -266,7 +266,7 @@ Yes. Choose the dual, triple, or 2×2 layout, order the sites in the sidebar, an
 Yes. macOS arm64 has a signed/notarized/stapled 1.0.3 preview; Windows x64 has an unsigned 1.0.3 preview. See [Install](#install) for exact caveats.
 
 **Does Qask upload attachments automatically?**  
-It can try. Qask matches local images, audio, or PDFs to a compatible site file input and sets the file through Electron's debugging protocol. If the site does not expose a usable input, Qask keeps the manual upload path. Treat automatic upload as experimental.
+It can try. Qask matches local images, audio, or PDFs to a compatible site file input and sets the file through Electron's debugging protocol. If the site does not expose a usable input, Qask does not send text to that panel and keeps the manual upload path. Treat automatic upload as experimental.
 
 **Is Qask free?**  
 Qask is open source under **AGPL-3.0-or-later**. Commercial licensing is available for proprietary distribution or hosted modifications; see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md).
@@ -334,7 +334,7 @@ Qask 是一个本地优先的 **多模型对比** 桌面工作区，也是一个
 - **附件工作流。** 支持图片、**音频或 PDF**、**本地录音**和本地截图。附件托盘在输入框上方，文字输入框在下方；可拖入文件后继续输入。
 - **可添加自定义 HTTPS 网页模型。** 默认只填入文字；只有对精确 origin 明确授权后，才会尝试自动发送。
 - **本地优先。** 每个网站独立持久化会话；无 Git/GitHub 扫描、无云同步、无 API Key。
-- **可检查的实现。** Electron 沙箱 webview、HTTPS origin 校验、窄 preload IPC、211 项本地测试。
+- **可检查的实现。** Electron 沙箱 webview、HTTPS origin 校验、窄 preload IPC、225 项本地测试；CI 在 Linux、macOS 和 Windows 上运行。
 
 ### 安装
 
@@ -353,7 +353,7 @@ npm start
 
 ### 隐私与边界
 
-Qask 不包含 Git、GitHub API、目录扫描、云同步或模型 API 集成；不会读取或上传 `.git`、本地仓库、SSH 密钥、Cookie、环境文件或浏览器 profile。只有你明确提交的文字才会被尝试交给活动网页。附件自动上传是实验性能力，失败时会回退到手动上传。完整说明见 [PRIVACY.md](PRIVACY.md)。
+Qask 不包含 Git、GitHub API、目录扫描、云同步或模型 API 集成；不会读取或上传 `.git`、本地仓库、SSH 密钥、Cookie、环境文件或浏览器 profile。只有你明确提交的文字才会被尝试交给活动网页。附件自动上传是实验性能力，失败时该网页不会发送文字，需手动上传后重试。完整说明见 [PRIVACY.md](PRIVACY.md)。
 
 Qask 与 OpenAI、Google、Anthropic、Microsoft、字节跳动、DeepSeek、月之暗面及其产品**没有隶属、赞助或授权关系**。
 

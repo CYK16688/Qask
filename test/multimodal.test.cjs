@@ -20,6 +20,115 @@ const createRendererAttachmentInspectionHarness = () => {
   return new Function('window', `${source}\nreturn { inspectSelectedAttachments };`);
 };
 
+const createDispatchHarness = ({
+  upload = async () => ({ ok: true }),
+  settings = { autoUploadAttachments: true },
+  localAttachments = [{ id: 'att-1', filePath: '/tmp/photo.png' }],
+} = {}) => {
+  const start = renderer.indexOf('async function dispatchMessage');
+  const end = renderer.indexOf('function getResultStatusLevel');
+  const source = renderer.slice(start, end);
+  const calls = { uploads: [], executed: [] };
+  const model = {
+    id: 'test',
+    label: 'Test',
+    injectableOrigins: ['https://chatgpt.com'],
+    allowAutoSend: true,
+    composeMessageScript: () => 'compose-script',
+  };
+  const dispatchMessage = new Function(
+    'getPanelLabel', 'BROADCAST_STATUS', 'modelRegistry', 'dispatchCoordinator',
+    'isTrustedGuestUrl', 'attachments', 'appSettings', 'window',
+    'getAttachmentUploadSettleMs', 'buildOriginGuardedScript', 'buildGenericScript',
+    'buildManualAttachmentReport', 'buildDispatchFailureHint',
+    `${source}\nreturn dispatchMessage;`,
+  )(
+    (panel) => panel?.label || panel?.modelId || '面板',
+    { error: 'error', success: 'success', pending: 'pending', partial: 'partial' },
+    new Map([[model.id, model]]),
+    { isBusy: () => false, busyForMs: () => 0, run: (_webview, task) => task() },
+    () => true,
+    new Map(localAttachments.map((entry) => [entry.id, entry])),
+    settings,
+    {
+      qask: {
+        attachments: {
+          uploadToGuest: async (payload) => {
+            calls.uploads.push(payload);
+            return upload(payload);
+          },
+        },
+      },
+    },
+    () => 0,
+    (script) => script,
+    () => 'generic-fallback',
+    (manifest) => ({ requested: manifest.length, assigned: 0, confirmed: 0, unverified: [], manualRequired: [] }),
+    () => 'dispatch hint',
+  );
+  const panelState = {
+    modelId: 'test',
+    label: 'Test',
+    ready: true,
+    webview: {
+      getURL: () => 'https://chatgpt.com/',
+      getWebContentsId: () => 42,
+      executeJavaScript: async (script) => {
+        calls.executed.push(script);
+        return { success: true, autoSent: true };
+      },
+    },
+  };
+  return { dispatchMessage, calls, panelState };
+};
+
+test('a failed automatic upload blocks text sending for that panel instead of sending text alone', async () => {
+  const { dispatchMessage, calls, panelState } = createDispatchHarness({ upload: async () => ({ ok: false }) });
+  const result = await dispatchMessage(panelState, 'hello', [{ id: 'att-1', name: 'photo.png' }]);
+
+  assert.equal(result.status, 'error');
+  assert.equal(result.attemptedAutoSend, false);
+  assert.equal(result.attachmentUploadFailed, true);
+  assert.match(result.message, /文字未发送/);
+  assert.deepEqual(calls.uploads, [{ webContentsId: 42, filePaths: ['/tmp/photo.png'] }]);
+  assert.deepEqual(calls.executed, []);
+});
+
+test('an attachment without a verifiable local path is not sent under automatic upload', async () => {
+  const { dispatchMessage, calls, panelState } = createDispatchHarness({ localAttachments: [] });
+  const result = await dispatchMessage(panelState, 'hello', [{ id: 'att-1', name: 'photo.png' }]);
+
+  assert.equal(result.status, 'error');
+  assert.equal(result.attachmentUploadFailed, true);
+  assert.match(result.message, /本地附件路径不可用/);
+  assert.deepEqual(calls.uploads, []);
+  assert.deepEqual(calls.executed, []);
+});
+
+test('automatic upload places the files before any text is sent', async () => {
+  const { dispatchMessage, calls, panelState } = createDispatchHarness();
+  const result = await dispatchMessage(panelState, 'hello', [{ id: 'att-1', name: 'photo.png' }]);
+
+  assert.equal(result.status, 'success');
+  assert.equal(result.attachmentUploaded, true);
+  assert.equal(calls.uploads.length, 1);
+  assert.equal(calls.executed.length, 1);
+  assert.match(result.message, /附件已填入网页上传控件/);
+});
+
+test('disabling automatic upload keeps the documented text-only behavior', async () => {
+  const { dispatchMessage, calls, panelState } = createDispatchHarness({
+    settings: { autoUploadAttachments: false },
+  });
+  const result = await dispatchMessage(panelState, 'hello', [{ id: 'att-1', name: 'photo.png' }]);
+
+  assert.equal(result.status, 'success');
+  assert.equal(result.attachmentUploaded, false);
+  assert.equal(calls.uploads.length, 0);
+  assert.equal(calls.executed.length, 1);
+  assert.match(result.message, /附件仍在本机/);
+});
+
 test('attachment validation allows only bounded image, audio, and PDF selections', () => {
   const { ATTACHMENT_LIMITS, getAttachmentKind, validateAttachmentMeta } = createMultimodalHarness();
   const selected = [];
@@ -30,7 +139,11 @@ test('attachment validation allows only bounded image, audio, and PDF selections
   assert.equal(getAttachmentKind('text/plain'), null);
 
   assert.deepEqual(validateAttachmentMeta({ name: 'voice.webm', type: 'audio/webm', size: 1024 }, selected), { valid: true, kind: 'audio' });
+  // Dragged files can reach the queue with an empty MIME type; the main-process
+  // inspection result supplies the kind in that case.
+  assert.deepEqual(validateAttachmentMeta({ name: 'voice.m4a', type: '', size: 1024 }, selected, 'audio'), { valid: true, kind: 'audio' });
   assert.equal(validateAttachmentMeta({ name: 'notes.txt', type: 'text/plain', size: 1024 }, selected).valid, false);
+  assert.equal(validateAttachmentMeta({ name: 'image.svg', type: 'image/svg+xml', size: 1024 }, selected).valid, false);
   assert.equal(validateAttachmentMeta({ name: 'large.png', type: 'image/png', size: ATTACHMENT_LIMITS.maxImageBytes + 1 }, selected).valid, false);
 });
 
@@ -62,9 +175,8 @@ test('selected attachments are main-process approved before they join the local 
       attachments: {
         inspect: async (file) => {
           inspected.push(file.name);
-          return file.name === 'safe.pdf'
-            ? { allowed: true }
-            : { allowed: false, reason: 'hidden-or-git-path' };
+          if (file.name === 'safe.pdf') return { allowed: true, attachmentKind: 'document' };
+          return { allowed: false, reason: 'hidden-or-git-path' };
         },
       },
     },
@@ -78,6 +190,33 @@ test('selected attachments are main-process approved before they join the local 
   assert.deepEqual(inspected, ['safe.pdf', '.git/config']);
   assert.deepEqual(result.approved.map((file) => file.name), ['safe.pdf']);
   assert.deepEqual(result.rejected.map((entry) => entry.file.name), ['.git/config']);
+  assert.equal(result.kinds.get(result.approved[0]), 'document');
+});
+
+test('attachment inspection rejects approved paths that lack a supported kind', async () => {
+  const createHarness = createRendererAttachmentInspectionHarness();
+  const { inspectSelectedAttachments } = createHarness({
+    qask: {
+      attachments: {
+        inspect: async (file) => (
+          file.name === 'picture.png'
+            ? { allowed: true, filePath: '/tmp/picture.png', attachmentKind: 'image' }
+            : { allowed: true, filePath: `/tmp/${file.name}` }
+        ),
+      },
+    },
+  });
+
+  const result = await inspectSelectedAttachments([
+    { name: 'picture.png' },
+    { name: 'metadata-less.pdf' },
+  ]);
+
+  // The renderer trusts the main-process kind but still fails closed when the
+  // bridge cannot name a supported kind at all.
+  assert.deepEqual(result.approved.map((file) => file.name), ['picture.png']);
+  assert.equal(result.kinds.get(result.approved[0]), 'image');
+  assert.deepEqual(result.rejected.map((entry) => entry.file.name), ['metadata-less.pdf']);
 });
 
 test('attachment selection fails closed when the local-data inspection bridge is unavailable', async () => {
@@ -400,6 +539,7 @@ test('the round summary counts every recipient, including an all-partial attachm
     filled: 0,
     attachmentOnly: 3,
     pending: 0,
+    skipped: 0,
     timedOut: 0,
     failed: 0,
   });
@@ -408,22 +548,24 @@ test('the round summary counts every recipient, including an all-partial attachm
     { status: 'success', attemptedAutoSend: true },
     { status: 'success', attemptedAutoSend: false },
     { status: 'pending' },
+    { status: 'skipped' },
     { status: 'error', timedOut: true },
     { status: 'error' },
     { status: 'partial', attemptedAutoSend: false },
   ]);
   assert.deepEqual(mixed, {
-    total: 6,
+    total: 7,
     attemptedAutoSend: 1,
     filled: 1,
     attachmentOnly: 1,
     pending: 1,
+    skipped: 1,
     timedOut: 1,
     failed: 1,
   });
 
   // Every recipient lands in exactly one bucket, so no panel can vanish silently.
-  const buckets = mixed.attemptedAutoSend + mixed.filled + mixed.attachmentOnly + mixed.pending + mixed.timedOut + mixed.failed;
+  const buckets = mixed.attemptedAutoSend + mixed.filled + mixed.attachmentOnly + mixed.pending + mixed.skipped + mixed.timedOut + mixed.failed;
   assert.equal(buckets, mixed.total);
 });
 

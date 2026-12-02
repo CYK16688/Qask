@@ -33,7 +33,7 @@
   "scripts": {
     "start": "node scripts/run-electron.js",
     "dev": "node scripts/run-electron.js",
-    "test": "node --test test/**/*.test.cjs",
+    "test": "node --test \"test/*.test.cjs\"",
     "test:layout-ui": "node scripts/run-layout-ui-smoke.js",
     "check:public-source": "node scripts/verify-public-source.cjs",
     "package:mac": "electron-builder --mac dmg --arm64 --publish never",
